@@ -264,6 +264,15 @@ for loja in "${ALVO[@]}"; do
   echo "==> subindo $loja ($PROJETO)"
   # Sem `--build`: a imagem já chegou pronta, e o servidor não tem o código.
   compose_remoto "up -d --remove-orphans"
+  # O compose recria pelo que mudou na config, não pela imagem: `latest`
+  # apontando para uma imagem nova deixa o container de pé na antiga, e o
+  # deploy diria "pronto" sem ter trocado nada. Só o app; o Caddy fica.
+  rodando="$(ssh_run "$DOCKER inspect -f '{{.Image}}' $APP_CONTAINER")"
+  nova="$(ssh_run "$DOCKER image inspect -f '{{.Id}}' $IMAGE:latest")"
+  if [ "$rodando" != "$nova" ]; then
+    echo "==> $APP_CONTAINER estava numa imagem anterior; recriando"
+    compose_remoto "up -d --force-recreate --no-deps app"
+  fi
 
   echo "==> esperando o healthcheck de $APP_CONTAINER"
   healthy=false
