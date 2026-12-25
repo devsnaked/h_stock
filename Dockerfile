@@ -40,9 +40,28 @@ RUN mkdir config
 COPY config/config.exs config/${MIX_ENV}.exs config/
 RUN mix deps.compile
 
-# `assets.setup` instala tailwind, esbuild e roda `npm install` — por isso o
-# package.json vem antes do resto do front: só mexer num `.tsx` não refaz o
-# `npm install`.
+# O binário do esbuild entra antes, pelo `npm pack`: o `esbuild.install` busca
+# `registry.npmjs.org/<pacote>/<versão>`, que o npm já devolveu 502 por horas
+# enquanto o resto do registro funcionava — e o instalador não tenta de novo.
+# O `npm pack` lê o pacote inteiro e confere a integridade do tarball. Com o
+# binário no lugar, o `--if-missing` do `assets.setup` não baixa outra vez.
+# `ESBUILD_VERSION` acompanha `config :esbuild, version:`; se divergir, nada
+# quebra: o `assets.setup` só volta a baixar pelo caminho de sempre.
+ARG ESBUILD_VERSION=0.25.4
+RUN case "$(dpkg --print-architecture)" in \
+    amd64) target=linux-x64 ;; \
+    arm64) target=linux-arm64 ;; \
+    *) echo "arquitetura sem esbuild mapeado" >&2; exit 1 ;; \
+  esac \
+  && mkdir -p _build /tmp/esbuild && cd /tmp/esbuild \
+  && npm pack "@esbuild/${target}@${ESBUILD_VERSION}" \
+  && tar -xzf *.tgz \
+  && install package/bin/esbuild "/app/_build/esbuild-${target}" \
+  && cd / && rm -rf /tmp/esbuild
+
+# `assets.setup` instala tailwind, esbuild (se faltar) e roda `npm install` —
+# por isso o package.json vem antes do resto do front: só mexer num `.tsx` não
+# refaz o `npm install`.
 COPY assets/package.json assets/package-lock.json assets/
 RUN mix assets.setup
 

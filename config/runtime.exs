@@ -40,6 +40,38 @@ config :h_stock, :totp_issuer, System.get_env("TOTP_ISSUER", "Mercado")
 config :h_stock, :geocoding,
   user_agent: System.get_env("GEOCODING_USER_AGENT", "h_stock/1.0 (loja)")
 
+# Web Push (notificação no celular quando o pedido sai para entrega). As três
+# juntas, ou nada: sem elas o push fica desligado — `notify_user/2` não envia e
+# a tela de Segurança diz que o servidor não manda notificações. Gere o par com
+# `mix push.gen_keys`. Trocar as chaves invalida todos os aparelhos inscritos:
+# cada pessoa precisa ligar o switch de novo.
+#
+# Em teste quem decide é cada teste (`Application.put_env/3`): uma variável
+# exportada no shell não pode mudar o resultado da suíte.
+if config_env() != :test do
+  vapid =
+    for key <- ~w(VAPID_PUBLIC_KEY VAPID_PRIVATE_KEY VAPID_SUBJECT),
+        value = System.get_env(key),
+        value not in [nil, ""],
+        do: value
+
+  case vapid do
+    [public_key, private_key, subject] ->
+      # O serviço da Apple recusa o envio com outro formato, e o erro só
+      # apareceria no log na hora do primeiro aviso.
+      String.starts_with?(subject, ["mailto:", "https://"]) ||
+        raise "VAPID_SUBJECT precisa começar com mailto: ou https:// (recebido: #{subject})"
+
+      config :h_stock, :vapid,
+        public_key: public_key,
+        private_key: private_key,
+        subject: subject
+
+    _ ->
+      config :h_stock, :vapid, nil
+  end
+end
+
 if config_env() == :prod do
   # SQLite: o banco é um arquivo no disco da máquina que roda a aplicação.
   # `DATABASE_PATH` precisa apontar para um volume persistente — num container

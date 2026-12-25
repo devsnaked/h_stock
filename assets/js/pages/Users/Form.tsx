@@ -56,6 +56,7 @@ const CreateForm: React.FC = () => {
     role: "employee" as Role,
     can_manage_stock: false,
     can_manage_orders: false,
+    can_register_orders: false,
     can_view_dashboard: false,
     dashboard_sections: [] as DashboardSection[],
   });
@@ -145,9 +146,11 @@ const CreateForm: React.FC = () => {
         role={data.role}
         canManageStock={data.can_manage_stock}
         canManageOrders={data.can_manage_orders}
+        canRegisterOrders={data.can_register_orders}
         onRole={(role) => setData("role", role)}
         onCanManageStock={(value) => setData("can_manage_stock", value)}
         onCanManageOrders={(value) => setData("can_manage_orders", value)}
+        onCanRegisterOrders={(value) => setData("can_register_orders", value)}
       />
 
       <DashboardFields
@@ -172,6 +175,7 @@ const PermissionsForm: React.FC<{ user: User }> = ({ user }) => {
     role: user.role,
     can_manage_stock: user.canManageStock,
     can_manage_orders: user.canManageOrders,
+    can_register_orders: user.canRegisterOrders,
     can_view_dashboard: user.canViewDashboard,
     dashboard_sections: user.dashboardSections,
   });
@@ -191,9 +195,11 @@ const PermissionsForm: React.FC<{ user: User }> = ({ user }) => {
         role={data.role}
         canManageStock={data.can_manage_stock}
         canManageOrders={data.can_manage_orders}
+        canRegisterOrders={data.can_register_orders}
         onRole={(role) => setData("role", role)}
         onCanManageStock={(value) => setData("can_manage_stock", value)}
         onCanManageOrders={(value) => setData("can_manage_orders", value)}
+        onCanRegisterOrders={(value) => setData("can_register_orders", value)}
       />
 
       <DashboardFields
@@ -336,23 +342,27 @@ const PermissionFields: React.FC<{
   role: Role;
   canManageStock: boolean;
   canManageOrders: boolean;
+  canRegisterOrders: boolean;
   onRole: (role: Role) => void;
   onCanManageStock: (value: boolean) => void;
   onCanManageOrders: (value: boolean) => void;
+  onCanRegisterOrders: (value: boolean) => void;
 }> = ({
   role,
   canManageStock,
   canManageOrders,
+  canRegisterOrders,
   onRole,
   onCanManageStock,
   onCanManageOrders,
+  onCanRegisterOrders,
 }) => {
-  // Só o funcionário tem o que escolher. O administrador já passa por cima de
-  // toda permissão no servidor (`Core.Accounts.Permissions`, os plugs e as
-  // policies), e o entregador tem todas zeradas pelo domínio
-  // (`NormalizePermissions`) — nos dois casos, um interruptor aqui seria um
-  // interruptor morto. Interruptor morto parece defeito, então em vez dele a
-  // tela diz o que vale.
+  // Só o funcionário escolhe estoque e pedidos, e só o visualizador escolhe se
+  // vende. O administrador já passa por cima de toda permissão no servidor
+  // (`Core.Accounts.Permissions`, os plugs e as policies), e o entregador tem
+  // todas zeradas pelo domínio (`NormalizePermissions`) — nesses casos, um
+  // interruptor aqui seria um interruptor morto. Interruptor morto parece
+  // defeito, então em vez dele a tela diz o que vale.
   const escolhe = role === "employee";
 
   return (
@@ -364,13 +374,14 @@ const PermissionFields: React.FC<{
         <div
           role="group"
           aria-label="Perfil"
-          className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1"
+          className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1 sm:grid-cols-4"
         >
           {(
             [
               ["employee", "Funcionário"],
               ["driver", "Entregador"],
               ["admin", "Administrador"],
+              ["viewer", "Visualizador"],
             ] as const
           ).map(([value, label]) => (
             <button
@@ -414,6 +425,22 @@ const PermissionFields: React.FC<{
               <Switch checked={canManageOrders} onCheckedChange={onCanManageOrders} />
             </label>
           </>
+        ) : role === "viewer" ? (
+          <>
+            <label className="flex items-center justify-between gap-3">
+              <span className="space-y-0.5">
+                <span className="block text-sm font-medium">Registrar pedidos</span>
+                <span className="block text-xs text-muted-foreground">
+                  Abre a tela de venda. Editar, cancelar, despachar e dar baixa continuam fora.
+                </span>
+              </span>
+              <Switch checked={canRegisterOrders} onCheckedChange={onCanRegisterOrders} />
+            </label>
+            <p className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+              Fora isso, o visualizador consulta estoque, pedidos de toda a equipe, painel, equipe e
+              auditoria, mas nenhuma tela de cadastro ou alteração abre para ele.
+            </p>
+          </>
         ) : (
           <p className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
             {role === "admin"
@@ -445,7 +472,7 @@ const DASHBOARD_SECTIONS: {
   {
     value: "sales",
     label: "Vendas",
-    hint: "Faturamento, ticket médio, cancelamentos e a série por dia.",
+    hint: "Faturamento (à vista e a prazo), ticket médio, cancelamentos e a série por dia.",
   },
   {
     value: "receivables",
@@ -500,10 +527,10 @@ const DashboardFields: React.FC<{
   onCanViewDashboard: (value: boolean) => void;
   onSections: (sections: DashboardSection[]) => void;
 }> = ({ role, canViewDashboard, sections, onCanViewDashboard, onSections }) => {
-  // O painel é escolha só do funcionário: administrador vê tudo por definição
-  // e entregador não abre a tela. Para esses dois o cartão inteiro sai — quem
-  // explica é o cartão de permissões, e oito interruptores travados aqui só
-  // pareceriam defeito.
+  // O painel é escolha só do funcionário: administrador e visualizador veem
+  // tudo por definição e entregador não abre a tela. Para esses o cartão
+  // inteiro sai — quem explica é o cartão de permissões, e oito interruptores
+  // travados aqui só pareceriam defeito.
   if (role !== "employee") return null;
 
   const open = canViewDashboard;
@@ -581,4 +608,5 @@ const ROLE_HINT: Record<Role, string> = {
   driver:
     "Só a tela de entregas: recebe os pedidos que lhe mandam e marca a saída e a chegada.",
   admin: "Controla estoque, pedidos, equipe e o resumo da loja.",
+  viewer: "Vê tudo o que o administrador vê, sem cadastrar, alterar ou excluir nada.",
 };

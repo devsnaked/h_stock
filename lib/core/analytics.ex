@@ -34,17 +34,41 @@ defmodule Core.Analytics do
 
   alias Core.Clock
   alias Core.Inventory.Product
+  alias Core.Inventory.ProductPayment
   alias Core.Orders
   alias Core.Orders.Order
+  alias Core.Orders.PaymentReceipt
 
   @doc """
   Vendas do período: a série por dia, os totais e o que foi cancelado.
 
   Os dias sem venda entram zerados — um buraco no meio do gráfico é ruído; um
   zero é informação.
+
+  Os totais separam o faturamento à vista do a prazo (o a prazo é venda, mas
+  ainda não é dinheiro no caixa). A entrada de uma venda a prazo foi paga no
+  balcão e por isso conta como à vista; a prazo é só o restante. Para o grupo
+  do estoque vem também o que a faixa de preço custou: quanto se deixou de
+  faturar vendendo abaixo do preço de venda (contra o preço de venda do dia,
+  guardado no item) e quanto saiu pelo valor de custo. É a única leitura daqui
+  que carrega os itens, e só para quem vê o custo.
+
+  Com `payments?` (o administrador) os totais trazem também o que foi pago
+  pelos produtos no período (`Core.Inventory.ProductPayment`, pelo dia do
+  pagamento) e o faturamento já com esse valor abatido (`net_revenue`). A loja
+  inteira paga fornecedor, então o abatimento só faz sentido para quem vê as
+  vendas da loja inteira — é a mesma régua da policy do pagamento.
   """
-  def sales(actor, from, to, costs?) do
-    orders = orders(actor, from, to, [:status, :total, :cost_total, :discount_total])
+  def sales(actor, from, to, costs?, payments?) do
+    orders =
+      orders(
+        actor,
+        from,
+        to,
+        [:status, :total, :cost_total, :discount_total, :payment_due_on, :down_payment],
+        load: if(costs?, do: [:items], else: [])
+      )
+
     sold = Enum.filter(orders, &(&1.status == :completed))
     by_day = Enum.group_by(sold, &local_date(&1.inserted_at))
 
@@ -76,14 +100,73 @@ defmodule Core.Analytics do
           orders: length(sold),
           revenue: revenue,
           discount: sum(sold, & &1.discount_total),
-          ticket: if(sold == [], do: 0.0, else: revenue / length(sold))
+          ticket: if(sold == [], do: 0.0, else: revenue / length(sold)),
+          cash: sum(sold, &cash_of/1),
+          credit: sold |> Enum.reject(&is_nil(&1.payment_due_on)) |> sum(&Orders.financed/1)
         }
         |> with_costs(costs?, fn ->
-          %{cost: sum(sold, & &1.cost_total), profit: sum(sold, &profit_of/1)}
-        end),
+          %{
+            cost: sum(sold, & &1.cost_total),
+            profit: sum(sold, &profit_of/1),
+            pricing: pricing(Enum.flat_map(sold, & &1.items))
+          }
+        end)
+        |> with_payments(payments?, fn -> product_payments(actor, from, to, sold) end),
       cancellations: %{count: length(cancelled), total: sum(cancelled, & &1.total)}
     }
   end
+
+  defp with_payments(totals, false, _fun), do: totals
+  defp with_payments(totals, true, fun), do: Map.merge(totals, fun.())
+
+  # Pagamentos de produto pelo dia em que foram pagos — a data é da loja, e o
+  # recorte do painel também. As duas somas ficam em `Decimal` até o fim: o
+  # faturamento líquido é dinheiro, e subtração em ponto flutuante não é.
+  defp product_payments(actor, from, to, sold) do
+    paid =
+      ProductPayment
+      |> Ash.Query.filter(paid_on >= ^from and paid_on <= ^to)
+      |> Ash.Query.select([:id, :amount])
+      |> Ash.read!(actor: actor)
+
+    payments = Enum.reduce(paid, Decimal.new(0), &Decimal.add(&1.amount, &2))
+    revenue = Enum.reduce(sold, Decimal.new(0), &Decimal.add(&1.total, &2))
+
+    %{payments: number(payments), net_revenue: number(Decimal.sub(revenue, payments))}
+  end
+
+  # O que a faixa de preço custou no período. "Abaixo do preço" é a diferença
+  # para o preço de venda do dia, linha a linha; a linha pelo custo é contada
+  # **só** no quadro dela, senão as duas leituras somadas cobrariam o mesmo
+  # item duas vezes. Linha de antes da faixa não tem preço de venda guardado e
+  # fica de fora (não há com o que comparar).
+  defp pricing(items) do
+    at_cost = Enum.filter(items, & &1.at_cost)
+
+    below =
+      Enum.filter(items, fn item ->
+        item.list_price_per_gram != nil and
+          Decimal.lt?(item.price_per_gram, item.list_price_per_gram) and
+          not item.at_cost
+      end)
+
+    %{
+      below_list: %{
+        items: length(below),
+        amount:
+          sum(below, fn item ->
+            item.grams
+            |> Decimal.mult(Decimal.sub(item.list_price_per_gram, item.price_per_gram))
+            |> Decimal.round(2)
+          end)
+      },
+      at_cost: %{items: length(at_cost), total: sum(at_cost, & &1.total)}
+    }
+  end
+
+  # O que entrou no caixa na hora da venda: tudo, à vista; a entrada, a prazo.
+  defp cash_of(%{payment_due_on: nil, total: total}), do: total
+  defp cash_of(order), do: order.down_payment
 
   @doc """
   Vendas a prazo: o que os clientes devem **agora** e como o prazo andou no
@@ -93,16 +176,30 @@ defmodule Core.Analytics do
   continua sendo dinheiro na rua hoje, como a fila de entrega. O período
   responde outras perguntas: quanto da venda foi a prazo, e quanto entrou de
   pagamento (pela data em que entrou, não pela data da venda).
+
+  Em aberto, vencido e a vencer são o que **ainda falta** de cada venda
+  (`Orders.balance_due/1`): a entrada e as parcelas já recebidas não são
+  dívida de ninguém. O vendido a prazo do período é o que ficou para depois
+  no dia da venda (`Orders.financed/1`). O recebido são os valores dos
+  comprovantes anexados no período.
   """
   def receivables(actor, from, to) do
     today = Clock.today()
     week_end = Date.add(today, 6)
-    {start_at, end_at} = Clock.range(from, to)
 
     open =
       Order
       |> Ash.Query.filter(status == :completed and not is_nil(payment_due_on) and is_nil(paid_at))
-      |> Ash.Query.select([:id, :customer_name, :total, :status, :payment_due_on, :paid_at])
+      |> Ash.Query.select([
+        :id,
+        :customer_name,
+        :total,
+        :down_payment,
+        :amount_received,
+        :status,
+        :payment_due_on,
+        :paid_at
+      ])
       |> Ash.Query.sort(payment_due_on: :asc, inserted_at: :asc)
       |> Ash.read!(actor: actor)
 
@@ -116,22 +213,14 @@ defmodule Core.Analytics do
 
     sold =
       actor
-      |> orders(from, to, [:status, :total, :payment_due_on])
+      |> orders(from, to, [:status, :total, :down_payment, :payment_due_on])
       |> Enum.filter(&(&1.status == :completed))
 
     on_credit = Enum.filter(sold, &(&1.payment_due_on != nil))
-
-    received =
-      Order
-      |> Ash.Query.filter(
-        status == :completed and not is_nil(payment_due_on) and paid_at >= ^start_at and
-          paid_at < ^end_at
-      )
-      |> Ash.Query.select([:id, :total, :payment_due_on, :paid_at])
-      |> Ash.read!(actor: actor)
+    received = received(actor, from, to)
 
     revenue = sum(sold, & &1.total)
-    credit = sum(on_credit, & &1.total)
+    credit = sum(on_credit, &Orders.financed/1)
 
     %{
       open: tally(open),
@@ -143,10 +232,13 @@ defmodule Core.Analytics do
         total: credit,
         # Fração do faturamento do período que foi vendida a prazo.
         share: if(revenue == 0, do: 0.0, else: credit / revenue),
-        received: tally(received),
-        # Pago depois do dia combinado — a pontualidade de quem compra a prazo.
-        received_late:
-          Enum.count(received, &Date.after?(local_date(&1.paid_at), &1.payment_due_on))
+        received: %{
+          orders: received |> Enum.uniq_by(& &1.order_id) |> length(),
+          total: sum(received, & &1.amount)
+        },
+        # Parcelas pagas depois do dia combinado — a pontualidade de quem
+        # compra a prazo.
+        received_late: Enum.count(received, & &1.late?)
       },
       # O que está em aberto, pelo mês do vencimento: quanto entra quando.
       schedule:
@@ -163,7 +255,7 @@ defmodule Core.Analytics do
             id: order.id,
             code: Orders.code(order),
             customer_name: order.customer_name,
-            total: number(order.total),
+            total: number(Orders.balance_due(order)),
             payment_due_on: Date.to_iso8601(order.payment_due_on),
             days_late: Date.diff(today, order.payment_due_on)
           }
@@ -171,7 +263,42 @@ defmodule Core.Analytics do
     }
   end
 
-  defp tally(orders), do: %{orders: length(orders), total: sum(orders, & &1.total)}
+  defp tally(orders), do: %{orders: length(orders), total: sum(orders, &Orders.balance_due/1)}
+
+  # Parcelas recebidas no período: os comprovantes com valor, pela data em que
+  # foram anexados. O comprovante é lido sem ator — a policy dele é do gestor
+  # de pedidos — e só conta o de pedido que o ator alcança: a mesma régua de
+  # quem vê os pedidos, aplicada na leitura deles.
+  defp received(actor, from, to) do
+    {start_at, end_at} = Clock.range(from, to)
+
+    receipts =
+      PaymentReceipt
+      |> Ash.Query.filter(
+        not is_nil(amount) and inserted_at >= ^start_at and inserted_at < ^end_at
+      )
+      |> Ash.Query.select([:id, :order_id, :amount, :inserted_at])
+      |> Ash.read!(authorize?: false)
+
+    ids = receipts |> Enum.map(& &1.order_id) |> Enum.uniq()
+
+    due_on =
+      Order
+      |> Ash.Query.filter(id in ^ids and status == :completed)
+      |> Ash.Query.select([:id, :payment_due_on])
+      |> Ash.read!(actor: actor)
+      |> Map.new(&{&1.id, &1.payment_due_on})
+
+    for receipt <- receipts, Map.has_key?(due_on, receipt.order_id) do
+      due = Map.fetch!(due_on, receipt.order_id)
+
+      %{
+        order_id: receipt.order_id,
+        amount: receipt.amount,
+        late?: due != nil and Date.after?(local_date(receipt.inserted_at), due)
+      }
+    end
+  end
 
   @doc """
   Pedidos por hora do dia. Responde "a que horas a loja vende?", que é o
@@ -194,12 +321,17 @@ defmodule Core.Analytics do
   @doc """
   Os dez produtos que mais renderam no período, com peso vendido — o ranking
   que diz o que repor primeiro. É a única categoria que carrega os itens.
+
+  O faturamento daqui é **o mesmo do pedido**: o desconto é rateado pelas
+  linhas, na proporção do que cada uma valia, e o arredondamento fica na
+  última. Sem isso o ranking somaria o preço de tabela e não fecharia com o
+  total do período — e o lucro contaria desconto como se fosse margem.
   """
   def products(actor, from, to, costs?) do
     actor
-    |> orders(from, to, [:status], load: [:items])
+    |> orders(from, to, [:status, :subtotal, :discount_total, :total], load: [:items])
     |> Enum.filter(&(&1.status == :completed))
-    |> Enum.flat_map(& &1.items)
+    |> Enum.flat_map(&net_items/1)
     |> Enum.group_by(& &1.product_name)
     |> Enum.map(fn {name, items} ->
       base = %{
@@ -215,6 +347,39 @@ defmodule Core.Analytics do
     end)
     |> Enum.sort_by(& &1.revenue, :desc)
     |> Enum.take(10)
+  end
+
+  # Rateia o desconto do pedido pelas linhas, na proporção do peso de cada uma
+  # no subtotal (todas as linhas de um pedido saem com o mesmo abatimento: o
+  # desconto é do pedido, não de um produto). A sobra do arredondamento vai
+  # para a última linha, para a soma fechar exatamente com o total do pedido.
+  defp net_items(%{items: []}), do: []
+
+  # Subtotal zero (tudo vendido a preço zero) não tem proporção a ratear.
+  # `Decimal` não casa com `== 0` num guard: a conferência é aqui dentro.
+  defp net_items(order) do
+    if Decimal.eq?(order.subtotal, 0), do: order.items, else: prorate(order)
+  end
+
+  defp prorate(order) do
+    factor = Decimal.div(order.total, order.subtotal)
+    last = length(order.items) - 1
+
+    {items, _left} =
+      order.items
+      |> Enum.with_index()
+      |> Enum.map_reduce(order.total, fn {item, index}, left ->
+        total =
+          if index == last do
+            left
+          else
+            item.total |> Decimal.mult(factor) |> Decimal.round(2)
+          end
+
+        {Map.put(item, :total, total), Decimal.sub(left, total)}
+      end)
+
+    items
   end
 
   @doc "Quanto cada pessoa do balcão registrou no período."
@@ -262,14 +427,18 @@ defmodule Core.Analytics do
     }
   end
 
-  # A rua agora: o que já foi vendido e ainda não chegou, e o que foi
-  # confirmado hoje. São contagens no banco — não passam pela lista do
+  # A rua agora: o que já foi vendido e ainda não chegou — separado em parado
+  # no balcão e a caminho, cada um com o seu filtro na lista de pedidos — e o
+  # que foi confirmado hoje. São contagens no banco — não passam pela lista do
   # período, justamente porque não são do período.
   defp queue(actor) do
     {day_start, day_end} = Clock.today_range()
+    queue = Ash.Query.for_read(Order, :to_deliver, %{}, actor: actor)
 
     %{
-      to_deliver: Order |> Ash.Query.for_read(:to_deliver, %{}, actor: actor) |> Ash.count!(),
+      pending: queue |> Ash.Query.filter(delivery_status == :pending) |> Ash.count!(),
+      out_for_delivery:
+        queue |> Ash.Query.filter(delivery_status == :out_for_delivery) |> Ash.count!(),
       delivered_today:
         Order
         |> Ash.Query.filter(

@@ -6,10 +6,13 @@ defmodule Core.Accounts.Changes.NormalizePermissions do
   formulário, ou um `set_permissions` chamado de qualquer outro lugar, não
   deixa uma permissão de pé onde ela não deveria estar:
 
-    * **entregador não gerencia e não analisa nada.** As permissões
+    * **entregador e visualizador não têm permissão nenhuma.** As permissões
       (`can_manage_stock`, `can_manage_orders`, `can_view_dashboard`,
       `dashboard_sections`) só descrevem quem trabalha no balcão; quem vira
-      entregador perde todas.
+      entregador perde todas. O visualizador também: o que ele enxerga vem do
+      perfil (como o admin), e flag nenhuma o deixa agir — fora
+      `can_register_orders`, que é dele e só dele: os outros perfis vendem
+      (ou não) pelo próprio perfil, e a flag é zerada neles.
 
     * **seção de painel sem painel não existe.** Sem `can_view_dashboard` a
       lista de seções é esvaziada: permissão pendurada é a que volta a valer
@@ -25,10 +28,14 @@ defmodule Core.Accounts.Changes.NormalizePermissions do
   @impl true
   def change(changeset, _opts, _context) do
     case Ash.Changeset.get_attribute(changeset, :role) do
-      :driver -> clear(changeset)
-      _role -> normalize_dashboard(changeset)
+      :viewer -> clear(changeset)
+      :driver -> changeset |> clear() |> no_register_flag()
+      _role -> changeset |> normalize_dashboard() |> no_register_flag()
     end
   end
+
+  defp no_register_flag(changeset),
+    do: Ash.Changeset.force_change_attribute(changeset, :can_register_orders, false)
 
   defp clear(changeset) do
     changeset

@@ -10,6 +10,10 @@ defmodule Web.ProductController do
   O estoque é movimentado por **lote**: entrada abre um lote novo (com o custo
   pago), saída e ajuste dizem em qual lote estão mexendo. Custo e histórico só
   vão para a tela de quem gerencia estoque (`manages_stock?/1`).
+
+  O que se pagou pelo produto (`Core.Inventory.ProductPayment`) é do
+  administrador: a aba de pagamentos só vira prop para ele, e lançar exige a
+  rota de admin e a policy do recurso.
   """
   use Web, :controller
 
@@ -18,23 +22,31 @@ defmodule Web.ProductController do
   alias Core.Inventory
   alias Core.Inventory.Batch
   alias Core.Inventory.Product
+  alias Core.Inventory.ProductPayment
   alias Core.Inventory.StockMovement
   alias Web.Serializers
 
   def index(conn, params) do
     user = actor(conn)
     search = params["q"]
+    # Custo da compra e quanto já se pagou dela: o card do admin (e do
+    # visualizador) mostra os dois. Para os outros a conta nem é feita.
+    admin? = admin_view?(user)
 
     products =
       Product
       |> search_query(search)
       |> Ash.Query.sort(name: :asc)
+      |> Ash.Query.load(if admin?, do: [:purchased_cost, :paid_total], else: [])
       |> Ash.read!(actor: user)
 
     conn
     |> assign_prop(
       :products,
-      Enum.map(products, &Serializers.product(&1, costs: manages_stock?(user)))
+      Enum.map(
+        products,
+        &Serializers.product(&1, costs: sees_stock?(user), payments: admin?)
+      )
     )
     |> assign_prop(:search, search)
     |> render_inertia("Products/Index")
@@ -50,7 +62,9 @@ defmodule Web.ProductController do
     case fetch(Product, id, actor: actor(conn)) do
       {:ok, product} ->
         conn
-        |> assign_prop(:product, Serializers.product(product))
+        # O formulário é do grupo do estoque (a rota exige): o valor de custo
+        # vai junto.
+        |> assign_prop(:product, Serializers.product(product, costs: true))
         |> render_inertia("Products/Form")
 
       :error ->
@@ -64,7 +78,7 @@ defmodule Web.ProductController do
 
   def show(conn, %{"id" => id} = params) do
     user = actor(conn)
-    load = if manages_stock?(user), do: [:stock_cost_value], else: []
+    load = if sees_stock?(user), do: [:stock_cost_value], else: []
 
     case fetch(Product, id, actor: user, load: load) do
       {:ok, product} -> render_show(conn, product, user, params)
@@ -73,7 +87,7 @@ defmodule Web.ProductController do
   end
 
   defp render_show(conn, product, user, params) do
-    costs = manages_stock?(user)
+    costs = sees_stock?(user)
     number = page_number(params["historico"])
 
     batches =
@@ -104,8 +118,75 @@ defmodule Web.ProductController do
     # O histórico aponta para o pedido que gerou cada saída — mas só vira link
     # para quem alcança pedido de outra pessoa. Sem isso a tela ofereceria um
     # caminho que termina em "pedido não encontrado".
-    |> assign_prop(:can_open_orders, manages_orders?(user))
+    |> assign_prop(:can_open_orders, sees_orders?(user))
+    |> assign_payments(product, user)
     |> render_inertia("Products/Show")
+  end
+
+  # Os pagamentos não são escondidos na tela: para quem não é admin (nem
+  # visualizador), o prop nem existe.
+  defp assign_payments(conn, product, %{role: role} = user) when role in [:admin, :viewer] do
+    payments =
+      ProductPayment
+      |> Ash.Query.for_read(:for_product, %{product_id: product.id}, actor: user)
+      |> Ash.read!()
+
+    conn
+    |> assign_prop(:payments, Enum.map(payments, &Serializers.product_payment/1))
+    |> assign_prop(:today, Date.to_iso8601(Core.Clock.today()))
+  end
+
+  defp assign_payments(conn, _product, _user), do: conn
+
+  @doc """
+  Lança um pagamento feito pelo produto (ao fornecedor). Só o admin.
+
+  O valor chega em reais, como foi digitado ("1234,56"); o dia, em ISO. Sem
+  dia, vale hoje — é o caso comum, pagar e lançar na hora.
+  """
+  def register_payment(conn, %{"id" => id} = params) do
+    user = actor(conn)
+
+    with {:ok, product} <- fetch(Product, id, actor: user),
+         {:ok, attrs} <- payment_attrs(product, params) do
+      case Inventory.register_product_payment(attrs, actor: user) do
+        {:ok, _payment} ->
+          conn
+          |> put_flash(:info, "Pagamento lançado.")
+          |> redirect(to: ~p"/produtos/#{product.id}?aba=pagamentos")
+
+        {:error, error} ->
+          fail(conn, error, ~p"/produtos/#{product.id}?aba=pagamentos")
+      end
+    else
+      :error -> not_found(conn, ~p"/produtos", "Produto não encontrado.")
+      {:error, error} -> fail(conn, error, ~p"/produtos/#{id}?aba=pagamentos")
+    end
+  end
+
+  defp payment_attrs(product, params) do
+    with %Decimal{} = amount <- to_decimal(params["amount"]),
+         {:ok, paid_on} <- paid_on(params["paid_on"]) do
+      {:ok,
+       %{
+         product_id: product.id,
+         amount: amount,
+         paid_on: paid_on,
+         note: presence(params["note"])
+       }}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, [%{field: :amount, message: "informe o valor pago"}]}
+    end
+  end
+
+  defp paid_on(value) when value in [nil, ""], do: {:ok, Core.Clock.today()}
+
+  defp paid_on(value) do
+    case Date.from_iso8601(to_string(value)) do
+      {:ok, date} -> {:ok, date}
+      _ -> {:error, [%{field: :paid_on, message: "escolha o dia do pagamento"}]}
+    end
   end
 
   defp movements(nil), do: []
@@ -355,6 +436,7 @@ defmodule Web.ProductController do
 
     values = %{
       price_per_gram: to_price_per_gram(params["price"], unit),
+      min_price_per_gram: to_price_per_gram(params["min_price"], unit),
       min_stock_grams: to_grams(params["min_stock"], unit) || Decimal.new(0),
       initial_stock_grams: to_grams(params["initial_stock"], unit) || Decimal.new(0),
       initial_cost_per_gram: to_price_per_gram(params["initial_cost"], unit) || Decimal.new(0)

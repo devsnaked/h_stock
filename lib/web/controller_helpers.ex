@@ -35,6 +35,40 @@ defmodule Web.ControllerHelpers do
   def manages_orders?(_user), do: false
 
   @doc """
+  O visualizador: enxerga como o admin, não age. Ver `Core.Accounts.User`.
+  """
+  def viewer?(%{role: :viewer}), do: true
+  def viewer?(_user), do: false
+
+  @doc """
+  Quem **enxerga** o que é do admin (histórico de edição, pagamentos de
+  produto, auditoria): o admin e o visualizador. Para agir, continua sendo
+  `role == :admin` — e a policy decide.
+  """
+  def admin_view?(user), do: user.role == :admin or viewer?(user)
+
+  @doc """
+  Quem **enxerga** custo, lucro e histórico de estoque: quem gerencia o
+  estoque e o visualizador. Mexer continua sendo `manages_stock?/1`.
+  """
+  def sees_stock?(user), do: manages_stock?(user) or viewer?(user)
+
+  @doc """
+  Quem **enxerga** os pedidos da equipe inteira (e os comprovantes): quem
+  gerencia pedidos e o visualizador. Agir continua sendo `manages_orders?/1`.
+  """
+  def sees_orders?(user), do: manages_orders?(user) or viewer?(user)
+
+  @doc """
+  Quem registra venda: admin e funcionário pelo perfil; o visualizador só com
+  `can_register_orders`; o entregador nunca. Quem recusa de verdade é a
+  policy do `Core.Orders.Order`.
+  """
+  def registers_orders?(%{role: role}) when role in [:admin, :employee], do: true
+  def registers_orders?(%{role: :viewer, can_register_orders: true}), do: true
+  def registers_orders?(_user), do: false
+
+  @doc """
   Quem abre o painel da loja.
 
   A régua mora em `Core.Accounts.Permissions` porque o painel não é só uma

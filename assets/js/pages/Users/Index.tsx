@@ -16,7 +16,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { useCurrentUser } from "@/hooks/useAuth";
+import { useAuth, useCurrentUser } from "@/hooks/useAuth";
 import type { Role, User } from "@/types";
 
 type Props = { users: User[] };
@@ -25,22 +25,26 @@ const ROLE_LABEL: Record<Role, string> = {
   admin: "admin",
   employee: "funcionário",
   driver: "entregador",
+  viewer: "visualizador",
 };
 
 export default function UsersIndex({ users }: Props) {
   const me = useCurrentUser();
+  const { readOnly } = useAuth();
 
   return (
     <AppLayout
       title="Equipe"
       subtitle={`${users.length} ${users.length === 1 ? "pessoa" : "pessoas"}`}
       action={
-        <Button asChild size="sm">
-          <Link href="/usuarios/novo">
-            <Plus className="size-4" />
-            Novo
-          </Link>
-        </Button>
+        readOnly ? undefined : (
+          <Button asChild size="sm">
+            <Link href="/usuarios/novo">
+              <Plus className="size-4" />
+              Novo
+            </Link>
+          </Button>
+        )
       }
     >
       <ul className="space-y-2">
@@ -73,6 +77,12 @@ export default function UsersIndex({ users }: Props) {
                         gerencia pedidos
                       </Badge>
                     )}
+                    {user.role === "viewer" && user.canRegisterOrders && (
+                      <Badge variant="outline">
+                        <ShieldCheck className="size-3" />
+                        registra pedidos
+                      </Badge>
+                    )}
                     {/* Quantas seções, não quais: a lista inteira não cabe num
                         badge, e o número já diz se o painel dela é cheio ou
                         recortado. */}
@@ -86,15 +96,17 @@ export default function UsersIndex({ users }: Props) {
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1">
-                  <Button asChild variant="ghost" size="icon" aria-label={`Editar ${user.name}`}>
-                    <Link href={`/usuarios/${user.id}/editar`}>
-                      <Pencil className="size-4" />
-                    </Link>
-                  </Button>
+                {!readOnly && (
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button asChild variant="ghost" size="icon" aria-label={`Editar ${user.name}`}>
+                      <Link href={`/usuarios/${user.id}/editar`}>
+                        <Pencil className="size-4" />
+                      </Link>
+                    </Button>
 
-                  {user.id !== me.id && <AccessToggle user={user} />}
-                </div>
+                    {user.id !== me.id && <AccessToggle user={user} />}
+                  </div>
+                )}
               </CardContent>
             </Card>
           </li>

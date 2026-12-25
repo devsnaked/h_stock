@@ -11,9 +11,12 @@ renderização de páginas aqui.
   - `Core.Accounts` — usuários, perfis (`:admin`/`:employee`/`:driver`) e as
     permissões `can_manage_stock` e `can_manage_orders`;
   - `Core.Inventory` — produtos e histórico de estoque;
-  - `Core.Orders` — pedidos, seus itens e a entrega (endereço + entregador);
+  - `Core.Orders` — pedidos, seus itens, a entrega (endereço + entregador) e
+    os clientes;
   - `Core.Analytics` — as séries do painel; `Core.Geocoding` — endereço para
     coordenada (Nominatim/OSM).
+  - `Core.Notifications` — notificação no celular (Web Push) e os aparelhos
+    inscritos de cada pessoa.
 - `lib/web/` — camada web (`Web.*`). Controllers finos que devolvem páginas
   Inertia; nenhuma LiveView de aplicação.
 - `assets/js/pages/` — uma página React por componente Inertia. O nome que o
@@ -40,6 +43,18 @@ renderização de páginas aqui.
   entra no histórico de estoque, só no log de auditoria
   (`:stock_cost_corrected`, com o antes e o depois). Vale daqui para a frente:
   item de pedido já registrado guarda o custo que copiou.
+- **Pagamento de produto é dinheiro que saiu, não estoque.**
+  `Core.Inventory.ProductPayment` (aba "Pagamentos" do produto, rota
+  `POST /produtos/:id/pagamentos`) guarda o que o admin pagou pela
+  mercadoria, com o dia do pagamento (nunca no futuro). Não mexe em peso nem
+  em custo de lote; é imutável e escreve no log
+  (`:product_payment_registered`). O painel abate do faturamento os
+  pagamentos do período pelo `paid_on` (`Analytics.sales/5`, `payments` e
+  `net_revenue`) — só para o admin, a mesma régua da policy do recurso —,
+  como uma conta à vista (vendas − pago em produtos = líquido), não numa
+  dica. Na listagem do estoque, o card do admin traz o custo da compra
+  (`Product.purchased_cost`, soma de `Batch.total_cost`) contra o pago
+  (`Product.paid_total`); o serializer só manda os dois com `payments: true`.
 - **Toda saída escolhe o lote** — inclusive a venda. É o custo daquele lote
   que vira o lucro; sem a escolha, o lucro seria chute. Cancelamento devolve
   ao **mesmo** lote (`return_stock`), nunca abre um novo.
@@ -54,6 +69,26 @@ renderização de páginas aqui.
   `Web.Serializers` (`costs: true`), não a tela: o campo simplesmente não sai
   do servidor. O funcionário comum enxerga o lote (precisa, para vender), mas
   não o que ele custou.
+- **O preço da linha é uma faixa do produto, e escolhê-lo é do grupo do
+  estoque.** `Product.min_price_per_gram` ("valor de custo" na tela, o
+  mínimo de venda) até `price_per_gram` (o preço de venda, o máximo e o que o
+  balcão cobra). Admin ou `can_manage_stock` mandam `price_per_gram` por
+  linha, conferido contra a faixa em `BuildOrder.price_for/3`; quem pode é a
+  policy `Checks.SetsPrice` — manter o preço de uma linha na edição não
+  conta, para o balcão poder editar o resto. `at_cost` (o atalho para o
+  mínimo, por linha ou o pedido inteiro pela opção "Custo" do desconto) é
+  **desconto**, e é de todo mundo que vende.
+- **O desconto tem piso: o valor de custo.** O total do pedido não fica
+  abaixo da soma, linha a linha, de peso × valor de custo do produto
+  (`BuildOrder.check_discount_floor/4`, no registro e na edição dos itens).
+  Produto sem valor de custo não entra no piso. Por isso o valor de custo
+  sai também para quem monta pedido (`Serializers.product(min_price: true)`).
+  O valor de custo **não é o custo do lote**: o lucro continua saindo do
+  lote, e vender perto do mínimo pode dar prejuízo se o lote custou mais.
+  Produto sem valor de custo (cadastrado antes da faixa) vende só pelo preço
+  de venda; o cadastro e a edição do produto exigem o campo, as ações de
+  estoque não. O mesmo lote a preços diferentes são linhas diferentes, e o
+  saldo é conferido por lote, somando todas.
 - **Pedido pronto vai para um entregador.** O balcão escolhe para quem mandar
   na hora da venda (argumento `driver_id` do `:register`) ou depois, pela tela
   do pedido (`assign_driver`) — as duas portas passam pela mesma
@@ -66,20 +101,70 @@ renderização de páginas aqui.
   cancela e não despacha: só os pedidos que estão com ele
   (`Order.for_driver`). `can_manage_stock`/`can_manage_orders` são zerados
   para ele no domínio (`NormalizePermissions`), não na tela.
+- **Visualizador (`role: :viewer`) enxerga como o admin e não age.** Ver é
+  uma régua e agir é outra: as policies de leitura que são "só admin" (ou
+  do grupo do estoque/pedidos) aceitam o visualizador, e todo recurso de
+  estoque e pedido tem a trava "visualizador não cria, altera nem apaga" —
+  explícita, porque algumas escritas só pedem `actor_present()`. Flags são
+  zeradas para ele (`NormalizePermissions`), como no entregador. Na web,
+  `sees_stock?`/`sees_orders?`/`admin_view?` decidem o que se mostra e
+  `manages_*?` o que se oferece; o plug `ReadOnly` antecipa a recusa de
+  escrita e de tela de formulário (`/novo`, `/editar`), menos `/seguranca`
+  (a própria conta). Recurso ou ação nova: a leitura do admin vale para o
+  visualizador, a escrita não. **A exceção é vender:** com
+  `can_register_orders` (flag só dele; `NormalizePermissions` zera nos outros
+  perfis) ele registra pedido — a policy de criação de `Order`/`OrderItem`
+  e o plug abrem só `/pedidos/novo` e `POST /pedidos`. Editar, cancelar,
+  despachar e lançar pagamento, nem na própria venda. Na web, quem vende é
+  `registers_orders?` (é também quem recebe o link de acompanhamento).
 - **`can_manage_orders` é a régua dos pedidos**, igual à do estoque: sem ela o
   funcionário só alcança os pedidos que registrou; com ela, os de toda a
-  equipe (ver, cancelar, despachar). Admin já tem por definição.
-- **Endereço de entrega mora no pedido**, não num cadastro de cliente (que não
-  existe). As coordenadas (`delivery_lat/lon`) são gravadas junto quando a
+  equipe (ver, cancelar, despachar) — e por isso também lê os usuários
+  (policy de `User`), senão quem vendeu cada pedido sairia "—" na lista e no
+  painel. Admin já tem por definição.
+- **Cliente é cadastro (`Core.Orders.Customer`), e o pedido aponta para
+  ele.** `Order.customer_id` diz quem é; `Order.customer_name` é o nome
+  **como estava na venda** (retrato, como o preço do item): renomear o
+  cliente não reescreve pedido antigo. O nome não se repete sem caixa,
+  acento ou espaço (`Customer.key/1`, índice único em `key`). Quem vende
+  cadastra na própria venda: nome novo digitado no pedido vira cliente na
+  transação do registro/edição (`Changes.SetCustomer`); a tela de clientes
+  (`/clientes`) cria e corrige só para o gestor de pedidos, e ler é de todo
+  o balcão (entregador, não). Na tela, toda venda pede o cliente; no
+  domínio, só a prazo — como a forma de pagamento. Quanto cada um deve é
+  `Core.Orders.customer_balances/2`, lido **com o ator**: o funcionário
+  comum vê a dívida das vendas dele. Sem destroy: cliente com pedido não
+  some. Filtro de pedidos por cliente é pelo id (`?cliente=`), não pelo nome.
+- **Endereço de entrega mora no pedido**, não no cliente: cada entrega tem o
+  seu. As coordenadas (`delivery_lat/lon`) são gravadas junto quando a
   pessoa escolhe o ponto no mapa; a geocodificação (`Core.Geocoding`) é
   opcional — serviço fora do ar não pode impedir a venda.
 - **Venda a prazo é o pedido com `payment_due_on`.** Sem ele, a venda é à
   vista e não há o que receber. A prazo exige o nome do cliente e vencimento
-  de hoje em diante (dia da loja); fica em aberto (`paid_at` vazio) até
-  `:mark_paid`, que tem a régua do cancelamento (quem registrou ou
-  `can_manage_orders`; entregador não dá baixa). "Vencido" é
-  `Core.Orders.overdue?/2`, nunca conta feita na tela. "Não pagos" é
-  completo + a prazo + sem baixa — à vista e cancelado ficam de fora.
+  de hoje em diante (dia da loja); fica em aberto (`paid_at` vazio) até os
+  comprovantes cobrirem o restante. "Vencido" é `Core.Orders.overdue?/2`,
+  nunca conta feita na tela. "Não pagos" é completo + a prazo + sem quitação
+  — à vista e cancelado ficam de fora.
+- **A prazo, o pagamento se divide em entrada, parcelas e restante, e
+  parcela é comprovante com valor.** `down_payment` é o que o cliente pagou
+  no balcão na venda. Depois, cada comprovante que o gestor de pedidos anexa
+  diz quanto entrou (`PaymentReceipt.amount`): obrigatório enquanto falta
+  receber, maior que zero e no máximo o restante
+  (`Changes.CheckReceiptAmount`); à vista, quitado ou cancelado, o
+  comprovante vem sem valor. A soma fica em `Order.amount_received`, que só
+  `:settle_payments` mexe (`Changes.SettleReceipt`, na transação do
+  comprovante, somando ao anexar e subtraindo ao remover). O restante é
+  `Core.Orders.balance_due/1` (total − entrada − recebido); zerou, o pedido
+  está quitado (`paid_at` e log `:order_paid`), e remover um comprovante
+  antes da finalização reabre. **Não existe baixa sem comprovante**: o
+  botão "Recebido" (`:mark_paid`) acabou, e quem vendeu não recebe a própria
+  conta. Entrada menor que o total (`Changes.CheckDownPayment`, depois de
+  `BuildOrder`/`EditItems`), zerada na venda à vista e travada depois da
+  quitação; a edição não deixa o total abaixo de entrada + recebido, e a
+  venda com parcela recebida não vira à vista. No painel a entrada é caixa
+  ("à vista"); vendido a prazo é `Orders.financed/1` (do dia da venda); a
+  receber e vencido, o que ainda falta; recebido, os valores dos
+  comprovantes pela data de cada um.
 - **Pedido se edita, e o estoque anda junto.** `Order.edit` mexe em
   cliente, observação, endereço/ponto, forma de pagamento e itens (peso,
   incluir, tirar — `Changes.EditItems`). Peso a mais sai do lote, peso a
@@ -92,6 +177,45 @@ renderização de páginas aqui.
   do cancelamento. Quem editou (`edited_by`/`edited_at`) e o estado anterior
   (log `:order_updated`, com `antes`/`depois`, itens inclusos) são **só do
   admin**: o serializer só manda os campos com `edits: true`.
+- **Comprovante de pagamento é anexo do pedido, e é do gestor de pedidos.**
+  `Core.Orders.PaymentReceipt` (cartão "Comprovantes" na tela do pedido,
+  rotas `/pedidos/:id/comprovantes`) guarda foto ou PDF: anexar, abrir e
+  remover são de admin ou `can_manage_orders` (policy do recurso; o
+  serializer só manda `receipts` com `receipts: true`). **O arquivo mora no
+  banco**, para o backup e o `restore-dev.sh` levarem junto; o conteúdo
+  (`content`) fica fora das leituras normais e é pedido só por
+  `Orders.receipt_file/3`. **O tipo sai dos bytes** (JPEG, PNG, WebP, PDF;
+  `Changes.ReadReceiptFile`), nunca do nome ou do navegador, e é com ele que
+  o arquivo volta (`nosniff`). Até 5 MB; a foto é reduzida no navegador
+  (`lib/receipt.ts`) antes de subir. Anexar e remover vão para o log
+  (`:order_receipt_attached`/`:order_receipt_removed`); o arquivo removido
+  não volta.
+- **Pedido se finaliza, e finalizar é do gestor.** `Order.finalize` (admin
+  ou `can_manage_orders`) fecha o pedido; antes disso ele está "a
+  finalizar" (`finalized_at` vazio; filtro `situacao=a-finalizar`). Exige
+  entrega terminada (entregue ou retirada), venda a prazo quitada e
+  comprovante anexado em **qualquer** forma de pagamento — em dinheiro, a
+  foto das notas serve (`Validations.ReceiptBeforeFinalize`). A forma de pagamento (dinheiro,
+  Pix, cartão, transferência) é obrigatória na venda pela tela; no domínio,
+  só na finalização — pedido antigo sem ela a recebe ali. Finalizado não
+  perde comprovante, não troca a forma de pagamento nem volta à fila de
+  entrega; o log é `:order_finalized`.
+- **O cliente acompanha a entrega por um link, e o link é a chave.**
+  Quando o pedido sai, `Changes.EnsureTrackingToken` cria o
+  `tracking_token` (192 bits; reaberto, continua o mesmo) e
+  `Changes.NotifySeller` avisa quem vendeu — toast em tempo real
+  (`Web.UserChannel`) e push —, para ele mandar `/acompanhar/<token>` pelo
+  compartilhar do celular (o pedido não guarda telefone). A página pública
+  (sem login, `Referrer-Policy: no-referrer` por causa dos tiles) entra em
+  `Web.TrackingChannel`. **A posição é sinal, não dado**: o GPS do
+  entregador chega por `Web.DriverChannel`, `Core.Tracking` guarda só a
+  última em memória (ETS, sem trajeto) e a repassa **só enquanto o pedido
+  está a caminho**; entregue, cancelado ou reaberto, o link mostra o
+  estágio e mais nada. O socket (`Web.UserSocket`, `/socket`) conecta a
+  equipe pelo `socketToken` dos props compartilhados (só existe depois do
+  segundo fator) e o cliente anônimo, que só entra em `tracking:*`.
+  Navegador não manda GPS com a tela apagada: a tela do entregador pede
+  para ficar aberta e segura a tela acesa (Wake Lock).
 - **O painel é permissão, e cada seção dele também.** `can_view_dashboard`
   abre a home; `dashboard_sections` diz quais das nove seções (mapa, vendas,
   a prazo, horários, produtos, equipe, entrega, estoque, últimos pedidos)
@@ -133,6 +257,17 @@ renderização de páginas aqui.
   acertar; o que quebra em silêncio é o atalho — token na sessão antes do
   segundo fator, código aceito duas vezes, cookie que reponha a sessão sozinho.
   `test/web/controllers/totp_controller_test.exs` existe para isso.
+- **Notificação no celular é Web Push próprio, e é opcional.**
+  `Core.Notifications.notify_user/2` manda para todos os aparelhos da pessoa
+  (`PushSubscription`, um por `endpoint`, cada um só mexe nos seus) numa
+  tarefa supervisionada: devolve `:ok` na hora e nunca derruba quem chamou;
+  404/410 do serviço apaga o aparelho. A cifra (RFC 8291) e o VAPID (RFC 8292)
+  estão em `Core.Notifications.WebPush`, só com `:crypto` e `Req` — nada de
+  biblioteca de push. **Sem `VAPID_*` no ambiente é no-op**, e a tela de
+  Segurança diz isso em vez de mostrar o switch; o aviso dentro do app não
+  depende do push. O service worker (`priv/static/sw.js`) só mostra a
+  notificação e abre a URL: nada de cache offline. No iPhone o push só existe
+  com o site adicionado à Tela de Início (PWA, `manifest.webmanifest`).
 
 ## Regras da interface
 
@@ -250,9 +385,13 @@ pontos de registro já existentes:
   não passa pelo funil acima.
 - `Core.Inventory.Changes.LogProductChange` — cadastro e alteração de produto
   (só o que de fato mudou vira linha).
+- `Core.Inventory.Changes.LogProductPayment` — pagamento lançado para um
+  produto.
 - `Core.Orders.Changes.LogOrderEvent` — venda, cancelamento, despacho,
-  saída, entrega, reabertura, baixa de venda a prazo e edição (esta só
+  saída, entrega, reabertura, quitação de venda a prazo e edição (esta só
   quando algo de fato mudou, com o retrato do pedido antes e depois).
+- `Core.Orders.Changes.LogReceipt` — comprovante de pagamento anexado ou
+  removido, com o valor quando é parcela.
 
 Três coisas a respeitar ao mexer nisso:
 
@@ -288,6 +427,16 @@ Ação nova na lista exige três lugares: a constraint `one_of` de
   `pagination offset?: true, required?: false` — a tela passa `page:` e quem
   precisa varrer tudo (painel, relatório) continua lendo sem pedir página. Na
   tela, `assets/js/components/Pagination.tsx`.
+- **Os filtros da lista de pedidos moram na URL**, em português, e o
+  `OrderController.index/2` os devolve como `filters` já entendidos (valor
+  desconhecido vira `nil`, nunca erro). Filtro novo entra em três lugares:
+  `filters/2` e a função de query no controller, e `OrderFilters.tsx` (folha
+  e chip). "Quem vendeu" só vale para quem tem `can_manage_orders` — para os
+  outros a policy já limita a lista aos próprios pedidos.
+- **`OrderItem.list_price_per_gram` é o preço de venda do dia**, congelado
+  na linha ao entrar no pedido. É contra ele que o painel mede o que se
+  deixou de faturar abaixo do preço; linhas de antes da faixa não têm e
+  ficam fora da conta.
 - Props chegam ao React em camelCase (`camelize_props: true`), mesmo escritos
   em snake_case no Elixir. Structs do domínio passam por `Web.Serializers`.
   Os erros de validação também chegam camelizados (`customerName`): leia-os
@@ -306,6 +455,13 @@ Ação nova na lista exige três lugares: a constraint `one_of` de
   `config/config.exs`: este último é lido em tempo de compilação, e numa
   imagem Docker o valor de produção nunca chegaria nele. O deploy (release
   em container, Caddy na frente, banco num volume) está no README.
+- **Cada loja é uma instância, não um inquilino.** Lojas de outras regiões
+  rodam no mesmo servidor como projetos separados do compose
+  (`.env.prod.<loja>`, container `h_stock_<loja>`, volume próprio), com
+  banco, segredos, domínio e admin próprios; o domínio não tem `store_id` e
+  não deve ganhar um sem decisão explícita. O Caddy repassa **pelo nome do
+  container**, nunca por `app` (que resolve para qualquer loja na rede
+  compartilhada). Ver "Mais de uma loja" no README.
 - `mix precommit` e `npm --prefix assets run check` antes de encerrar.
 
 ## Project guidelines

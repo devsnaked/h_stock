@@ -24,7 +24,9 @@ defmodule Core.Orders.Changes.LogOrderEvent do
     :delivery_address,
     :delivery_lat,
     :delivery_lon,
-    :payment_due_on
+    :payment_due_on,
+    :down_payment,
+    :payment_method
   ]
 
   @impl true
@@ -115,6 +117,12 @@ defmodule Core.Orders.Changes.LogOrderEvent do
   defp sentence(:payment_due_on, old, new, _changed),
     do: ["Vencimento alterado de #{data(old)} para #{data(new)}"]
 
+  defp sentence(:down_payment, old, new, _changed),
+    do: ["Entrada alterada de #{Core.Audit.money(old)} para #{Core.Audit.money(new)}"]
+
+  defp sentence(:payment_method, old, new, _changed),
+    do: ["Forma de pagamento alterada de #{forma(old)} para #{forma(new)}"]
+
   defp snapshot(order, items) do
     @editable
     |> Map.new(fn field ->
@@ -134,13 +142,17 @@ defmodule Core.Orders.Changes.LogOrderEvent do
   defp texto(value), do: ~s("#{value}")
 
   defp summary(:order_registered, changeset, order) do
-    itens = changeset |> Ash.Changeset.get_argument(:items) |> length()
+    items = Ash.Changeset.get_argument(changeset, :items)
+    itens = length(items)
+    pelo_custo = Enum.count(items, &Core.Orders.Changes.BuildOrder.at_cost?/1)
 
     [
       "Venda de #{Core.Audit.money(order.total)} em #{itens} #{plural(itens)}",
+      if(pelo_custo > 0, do: "#{pelo_custo} #{plural(pelo_custo)} a preço de custo"),
       cliente(order),
       entrega(order),
-      prazo(order)
+      prazo(order),
+      order.payment_method && "pagamento em #{forma(order.payment_method)}"
     ]
     |> juntar()
   end
@@ -168,9 +180,20 @@ defmodule Core.Orders.Changes.LogOrderEvent do
 
   defp summary(:order_paid, _changeset, order) do
     [
-      "Pagamento a prazo recebido: #{Core.Audit.money(order.total)}",
+      "Venda a prazo quitada: #{Core.Audit.money(order.amount_received)} recebidos em comprovantes",
+      entrada(order),
       cliente(order),
       "vencia em #{data(order.payment_due_on)}"
+    ]
+    |> juntar()
+  end
+
+  defp summary(:order_finalized, _changeset, order) do
+    [
+      "Pedido finalizado",
+      "pago em #{forma(order.payment_method)}",
+      comprovantes(order.id),
+      "total #{Core.Audit.money(order.total)}"
     ]
     |> juntar()
   end
@@ -184,7 +207,8 @@ defmodule Core.Orders.Changes.LogOrderEvent do
       items: changeset |> Ash.Changeset.get_argument(:items) |> length(),
       customer_name: order.customer_name,
       delivery_status: to_string(order.delivery_status),
-      payment_due_on: order.payment_due_on && Date.to_iso8601(order.payment_due_on)
+      payment_due_on: order.payment_due_on && Date.to_iso8601(order.payment_due_on),
+      down_payment: to_string(order.down_payment)
     }
   end
 
@@ -199,8 +223,19 @@ defmodule Core.Orders.Changes.LogOrderEvent do
   defp details(:order_paid, _changeset, order) do
     %{
       total: to_string(order.total),
+      down_payment: to_string(order.down_payment),
+      received: to_string(order.amount_received),
       payment_due_on: Date.to_iso8601(order.payment_due_on),
       paid_at: to_string(order.paid_at)
+    }
+  end
+
+  defp details(:order_finalized, _changeset, order) do
+    %{
+      total: to_string(order.total),
+      payment_method: to_string(order.payment_method),
+      receipts: receipt_count(order.id),
+      finalized_at: to_string(order.finalized_at)
     }
   end
 
@@ -233,9 +268,41 @@ defmodule Core.Orders.Changes.LogOrderEvent do
   defp entrega(%{delivery_address: address}), do: "entrega em #{address}"
 
   defp prazo(%{payment_due_on: nil}), do: nil
-  defp prazo(%{payment_due_on: date}), do: "a prazo, vence em #{data(date)}"
+
+  defp prazo(%{payment_due_on: date} = order) do
+    case entrada(order) do
+      nil ->
+        "a prazo, vence em #{data(date)}"
+
+      entrada ->
+        "#{entrada}, restante de #{Core.Audit.money(Core.Orders.balance_due(order))} vence em #{data(date)}"
+    end
+  end
+
+  defp entrada(%{down_payment: down}) do
+    if Decimal.gt?(down, 0), do: "entrada de #{Core.Audit.money(down)}"
+  end
 
   defp data(date), do: Calendar.strftime(date, "%d/%m/%Y")
+
+  defp forma(nil), do: "(vazio)"
+  defp forma(method), do: Core.Orders.payment_method_label(method)
+
+  defp comprovantes(order_id) do
+    case receipt_count(order_id) do
+      0 -> "sem comprovante"
+      1 -> "1 comprovante"
+      n -> "#{n} comprovantes"
+    end
+  end
+
+  defp receipt_count(order_id) do
+    require Ash.Query
+
+    Core.Orders.PaymentReceipt
+    |> Ash.Query.filter(order_id == ^order_id)
+    |> Ash.count!(authorize?: false)
+  end
 
   defp plural(1), do: "item"
   defp plural(_count), do: "itens"

@@ -23,7 +23,9 @@ defmodule Web.DashboardController do
 
   Os números respeitam as policies: o funcionário vê os *seus* pedidos, o
   admin vê os da loja. Lucro e custo são outra régua ainda, a do estoque — o
-  mesmo grupo que enxerga custo em qualquer outra tela.
+  mesmo grupo que enxerga custo em qualquer outra tela. O que foi pago pelos
+  produtos (e o faturamento com isso abatido) é só do admin, como o próprio
+  pagamento.
   """
   use Web, :controller
 
@@ -36,7 +38,13 @@ defmodule Web.DashboardController do
     {from, to} = date_range(params)
     sections = dashboard_sections(user)
 
-    context = %{user: user, from: from, to: to, costs: manages_stock?(user)}
+    context = %{
+      user: user,
+      from: from,
+      to: to,
+      costs: sees_stock?(user),
+      payments: admin_view?(user)
+    }
 
     conn
     |> assign_prop(:range, %{from: Date.to_iso8601(from), to: Date.to_iso8601(to)})
@@ -61,8 +69,8 @@ defmodule Web.DashboardController do
     |> Enum.map(&Serializers.order(&1, costs: costs))
   end
 
-  defp data(:sales, %{user: user, from: from, to: to, costs: costs}),
-    do: Analytics.sales(user, from, to, costs)
+  defp data(:sales, %{user: user, from: from, to: to, costs: costs, payments: payments}),
+    do: Analytics.sales(user, from, to, costs, payments)
 
   defp data(:receivables, %{user: user, from: from, to: to}),
     do: Analytics.receivables(user, from, to)

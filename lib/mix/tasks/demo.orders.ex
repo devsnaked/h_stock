@@ -24,7 +24,8 @@ defmodule Mix.Tasks.Demo.Orders do
   A data de cada pedido é escrita direto na tabela depois de registrado:
   `inserted_at` é `create_timestamp`, e o domínio não deixa (bem) que uma
   venda escolha quando aconteceu. Para dado de mentira serve; nenhuma outra
-  parte do sistema faz isso.
+  parte do sistema faz isso. A venda a prazo paga é quitada pelo caminho de
+  verdade — um comprovante com o valor — e só a data dele é recuada.
   """
   use Mix.Task
 
@@ -36,6 +37,11 @@ defmodule Mix.Tasks.Demo.Orders do
   alias Core.Inventory
   alias Core.Inventory.Product
   alias Core.Orders
+
+  # Um PNG de 1×1: o comprovante de exemplo só precisa ser um arquivo válido.
+  @receipt_png Base.decode64!(
+                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+               )
 
   @impl Mix.Task
   def run(args) do
@@ -110,7 +116,9 @@ defmodule Mix.Tasks.Demo.Orders do
       # Uma em cada cinco a prazo. Registrada com vencimento hoje porque o
       # domínio não aceita prazo no passado; o `backdate/2` empurra o
       # vencimento para depois do dia da venda.
-      payment_due_on: if(Enum.random(1..5) == 1, do: Core.Clock.today())
+      payment_due_on: if(Enum.random(1..5) == 1, do: Core.Clock.today()),
+      # Como a venda nova da tela: sempre com forma de pagamento.
+      payment_method: Enum.random([:cash, :pix, :pix, :card, :transfer])
     }
 
     attrs =
@@ -200,12 +208,41 @@ defmodule Mix.Tasks.Demo.Orders do
       |> put_when(order.cancelled_at, :cancelled_at, DateTime.add(at, 45, :minute))
       |> Keyword.merge(payment(order, date))
 
+    {paid_at, fields} = Keyword.pop(fields, :paid_at)
+
     Core.Repo.update_all(
       from(o in "orders", where: o.id == type(^order.id, :binary_id)),
       set: fields
     )
 
+    if paid_at, do: pay(order, paid_at)
+
     order
+  end
+
+  # Quitada pelo comprovante com o valor que falta — o domínio dá a baixa —, e
+  # depois o dia do pagamento é recuado no comprovante e no pedido.
+  defp pay(order, paid_at) do
+    {:ok, receipt} =
+      Orders.attach_receipt(
+        %{
+          order_id: order.id,
+          filename: "comprovante.png",
+          content: @receipt_png,
+          amount: Orders.balance_due(order)
+        },
+        actor: Core.Demo.admin()
+      )
+
+    Core.Repo.update_all(
+      from(r in "order_receipts", where: r.id == type(^receipt.id, :binary_id)),
+      set: [inserted_at: paid_at]
+    )
+
+    Core.Repo.update_all(
+      from(o in "orders", where: o.id == type(^order.id, :binary_id)),
+      set: [paid_at: paid_at]
+    )
   end
 
   # Prazo de 7, 15 ou 30 dias a partir da venda. O que já venceu foi pago na

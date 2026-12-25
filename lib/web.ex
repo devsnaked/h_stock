@@ -17,7 +17,9 @@ defmodule Web do
   those modules here.
   """
 
-  def static_paths, do: ~w(assets fonts robots.txt)
+  # `sw.js` precisa morar na raiz: o escopo de um service worker é a pasta de
+  # onde ele vem, e as notificações abrem páginas do site inteiro.
+  def static_paths, do: ~w(assets fonts images robots.txt sw.js manifest.webmanifest)
 
   def router do
     quote do

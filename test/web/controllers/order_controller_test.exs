@@ -21,6 +21,7 @@ defmodule Web.OrderControllerTest do
     test "converte kg em gramas e aplica o desconto", %{conn: conn, product: product} do
       conn =
         post(conn, ~p"/pedidos", %{
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -48,7 +49,7 @@ defmodule Web.OrderControllerTest do
     end
 
     test "pedido sem itens é recusado", %{conn: conn} do
-      conn = post(conn, ~p"/pedidos", %{"items" => []})
+      conn = post(conn, ~p"/pedidos", %{"payment_method" => "cash", "items" => []})
 
       assert redirected_to(conn) == ~p"/pedidos/novo"
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "ao menos um produto"
@@ -57,6 +58,8 @@ defmodule Web.OrderControllerTest do
     test "item sem lote é recusado", %{conn: conn, product: product} do
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [%{"product_id" => product.id, "quantity" => "100", "unit" => "g"}]
         })
 
@@ -73,6 +76,8 @@ defmodule Web.OrderControllerTest do
 
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -101,6 +106,8 @@ defmodule Web.OrderControllerTest do
     test "estoque insuficiente volta com o motivo", %{conn: conn, product: product} do
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -119,6 +126,8 @@ defmodule Web.OrderControllerTest do
     test "guarda o endereço e o ponto escolhido no mapa", %{conn: conn, product: product} do
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -148,6 +157,8 @@ defmodule Web.OrderControllerTest do
 
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -173,6 +184,8 @@ defmodule Web.OrderControllerTest do
     test "retirada no balcão não guarda endereço", %{conn: conn, product: product} do
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -433,7 +446,7 @@ defmodule Web.OrderControllerTest do
       {:ok, _} = Orders.mark_delivered(order, actor: employee)
 
       conn = get(conn, ~p"/pedidos?entrega=entregues")
-      assert %{orders: [%{id: id}], filter: "entregues"} = inertia_props(conn)
+      assert %{orders: [%{id: id}], filters: %{entrega: "entregues"}} = inertia_props(conn)
       assert id == order.id
 
       conn = get(recycle(conn), ~p"/pedidos?entrega=pendentes")
@@ -445,6 +458,8 @@ defmodule Web.OrderControllerTest do
 
       conn =
         post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -505,7 +520,8 @@ defmodule Web.OrderControllerTest do
                 "unit" => "g"
               }
             ],
-            "customer_name" => "Dona Marta"
+            "customer_name" => "Dona Marta",
+            "payment_method" => "pix"
           },
           params
         )
@@ -550,6 +566,14 @@ defmodule Web.OrderControllerTest do
       assert Decimal.equal?(Ash.get!(Product, product.id, authorize?: false).stock_grams, 5_000)
     end
 
+    test "sem forma de pagamento volta com o motivo e não vende", %{conn: conn, product: product} do
+      conn = venda(conn, product, %{"payment_method" => ""})
+
+      assert redirected_to(conn) == ~p"/pedidos/novo"
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "forma de pagamento"
+      assert Decimal.equal?(Ash.get!(Product, product.id, authorize?: false).stock_grams, 5_000)
+    end
+
     test "o filtro de não pagos traz só o que falta receber, o que vence antes primeiro", %{
       conn: conn,
       employee: employee,
@@ -559,7 +583,7 @@ defmodule Web.OrderControllerTest do
       depois = a_prazo(employee, product, Date.add(today, 20))
       antes = a_prazo(employee, product, Date.add(today, 5))
       pago = a_prazo(employee, product, Date.add(today, 1))
-      {:ok, _} = Orders.mark_paid(pago, actor: employee)
+      pay(pago)
       cancelado = a_prazo(employee, product, Date.add(today, 2))
       {:ok, _} = Orders.cancel_order(cancelado, %{}, actor: employee)
 
@@ -568,36 +592,8 @@ defmodule Web.OrderControllerTest do
 
       conn = get(conn, ~p"/pedidos?pagamento=pendente")
 
-      assert %{orders: orders, unpaid: true} = inertia_props(conn)
+      assert %{orders: orders, filters: %{pagamento: "pendente"}} = inertia_props(conn)
       assert Enum.map(orders, & &1.id) == [antes.id, depois.id]
-    end
-
-    test "marcar como pago dá baixa e tira da lista", %{
-      conn: conn,
-      employee: employee,
-      product: product
-    } do
-      order = a_prazo(employee, product, Date.add(Core.Clock.today(), 5))
-
-      conn = post(conn, ~p"/pedidos/#{order.id}/pagamento")
-      assert redirected_to(conn) == ~p"/pedidos/#{order.id}"
-      assert Ash.get!(Orders.Order, order.id, authorize?: false).paid_at
-
-      assert %{orders: []} = inertia_props(get(recycle(conn), ~p"/pedidos?pagamento=pendente"))
-
-      # Segunda baixa é recusada com o motivo, sem trocar a data da primeira.
-      conn = post(recycle(conn), ~p"/pedidos/#{order.id}/pagamento")
-      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "já está pago"
-    end
-
-    test "o entregador não dá baixa", %{employee: employee, product: product} do
-      driver = driver_fixture()
-      order = a_prazo(employee, product, Date.add(Core.Clock.today(), 5))
-      {:ok, order} = Orders.assign_driver(order, driver.id, actor: employee)
-
-      build_conn() |> log_in(driver) |> post(~p"/pedidos/#{order.id}/pagamento")
-
-      assert Ash.get!(Orders.Order, order.id, authorize?: false).paid_at == nil
     end
   end
 
@@ -660,7 +656,7 @@ defmodule Web.OrderControllerTest do
           actor: employee
         )
 
-      {:ok, order} = Orders.mark_paid(order, actor: employee)
+      order = pay(order)
 
       conn =
         put(conn, ~p"/pedidos/#{order.id}", %{
@@ -744,6 +740,274 @@ defmodule Web.OrderControllerTest do
 
       assert redirected_to(conn) == ~p"/pedidos/#{order.id}/editar"
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "estoque insuficiente"
+    end
+  end
+
+  describe "venda pelo custo" do
+    setup do
+      product = product_fixture(price_per_gram: "0.10", stock_grams: 1_000, cost_per_gram: "0.04")
+
+      item = %{
+        "product_id" => product.id,
+        "batch_id" => batch_of(product).id,
+        "quantity" => "100",
+        "unit" => "g",
+        "at_cost" => true
+      }
+
+      %{product: product, item: item}
+    end
+
+    test "quem gerencia o estoque registra a linha pelo custo", %{conn: conn, item: item} do
+      conn =
+        conn
+        |> log_in(user_fixture(can_manage_stock: true))
+        |> post(~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
+          "items" => [item]
+        })
+
+      assert %{id: id} = redirected_params(conn)
+      order = Ash.get!(Orders.Order, id, authorize?: false, load: :items)
+      assert [%{at_cost: true}] = order.items
+      assert Decimal.equal?(order.total, "4.00")
+    end
+
+    test "o balconista vende pelo custo, mas não escolhe preço nem mandando à mão", %{
+      conn: conn,
+      item: item,
+      product: product
+    } do
+      conn = log_in(conn, user_fixture())
+
+      assert %{id: _} =
+               redirected_params(
+                 post(conn, ~p"/pedidos", %{
+                   "customer_name" => "Cliente Balcão",
+                   "payment_method" => "cash",
+                   "items" => [item]
+                 })
+               )
+
+      priced = Map.merge(item, %{"at_cost" => false, "price" => "70,00", "price_unit" => "kg"})
+
+      refute redirected_params(
+               post(conn, ~p"/pedidos", %{
+                 "customer_name" => "Cliente Balcão",
+                 "payment_method" => "cash",
+                 "items" => [priced]
+               })
+             )[:id]
+
+      assert Decimal.equal?(Ash.get!(Product, product.id, authorize?: false).stock_grams, 900)
+    end
+
+    test "o preço escolhido chega na unidade do produto e respeita a faixa", %{
+      conn: conn,
+      item: item
+    } do
+      conn = log_in(conn, user_fixture(can_manage_stock: true))
+      item = Map.merge(item, %{"at_cost" => false, "price" => "70,00", "price_unit" => "kg"})
+
+      created =
+        post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
+          "items" => [item]
+        })
+
+      assert %{id: id} = redirected_params(created)
+      [line] = Ash.get!(Orders.Order, id, authorize?: false, load: :items).items
+      assert Decimal.equal?(line.price_per_gram, "0.07")
+
+      refused =
+        post(conn, ~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
+          "items" => [%{item | "price" => "120,00"}]
+        })
+
+      assert redirected_to(refused) == ~p"/pedidos/novo"
+
+      assert Phoenix.Flash.get(refused.assigns.flash, :error) =~
+               "entre R$ 40,00/kg e R$ 100,00/kg"
+    end
+  end
+
+  describe "filtros da lista" do
+    setup do
+      joana = user_fixture(name: "Joana")
+      pedro = user_fixture(name: "Pedro")
+      gerente = user_fixture(can_manage_orders: true)
+      bruno = driver_fixture(name: "Bruno")
+      cafe = product_fixture(name: "Café", stock_grams: 10_000)
+      cha = product_fixture(name: "Chá", stock_grams: 10_000)
+      today = Core.Clock.today()
+
+      venda = fn actor, product, attrs ->
+        {:ok, order} =
+          Orders.register_order(Map.merge(%{items: [sale_item(product, 100)]}, attrs),
+            actor: actor
+          )
+
+        order
+      end
+
+      a_vista = venda.(joana, cafe, %{})
+      a_prazo = venda.(joana, cha, %{customer_name: "Zé", payment_due_on: Date.add(today, 5)})
+      vencido = venda.(pedro, cafe, %{customer_name: "Ana", payment_due_on: today})
+      pago = venda.(pedro, cha, %{customer_name: "Lia", payment_due_on: today})
+      pay(pago, actor: gerente)
+      cancelado = venda.(pedro, cafe, %{})
+      {:ok, _} = Orders.cancel_order(cancelado, %{}, actor: pedro)
+      {:ok, _} = Orders.assign_driver(a_vista, bruno.id, actor: joana)
+
+      Core.Repo.query!("update orders set payment_due_on = ? where id = ?", [
+        Date.to_iso8601(Date.add(today, -3)),
+        vencido.id
+      ])
+
+      %{
+        gerente: gerente,
+        joana: joana,
+        bruno: bruno,
+        cafe: cafe,
+        ids: %{
+          a_vista: a_vista.id,
+          a_prazo: a_prazo.id,
+          vencido: vencido.id,
+          pago: pago.id,
+          cancelado: cancelado.id
+        }
+      }
+    end
+
+    defp ids(conn, query) do
+      conn
+      |> get("/pedidos?" <> query)
+      |> inertia_props()
+      |> Map.fetch!(:orders)
+      |> MapSet.new(& &1.id)
+    end
+
+    test "situação, pagamento, vendedor, entregador e produto", %{
+      conn: conn,
+      gerente: gerente,
+      joana: joana,
+      bruno: bruno,
+      cafe: cafe,
+      ids: ids
+    } do
+      conn = log_in(conn, gerente)
+
+      assert ids(conn, "situacao=cancelados") == MapSet.new([ids.cancelado])
+      assert ids(conn, "pagamento=a-vista") == MapSet.new([ids.a_vista])
+      assert ids(conn, "pagamento=pendente") == MapSet.new([ids.a_prazo, ids.vencido])
+      assert ids(conn, "pagamento=vencidos") == MapSet.new([ids.vencido])
+      assert ids(conn, "pagamento=pagos") == MapSet.new([ids.pago])
+      assert ids(conn, "vendedor=#{joana.id}") == MapSet.new([ids.a_vista, ids.a_prazo])
+      assert ids(conn, "entregador=#{bruno.id}") == MapSet.new([ids.a_vista])
+
+      assert ids(conn, "produto=#{cafe.id}") ==
+               MapSet.new([ids.a_vista, ids.vencido, ids.cancelado])
+
+      # Filtros se somam.
+      assert ids(conn, "produto=#{cafe.id}&situacao=concluidos&vendedor=#{joana.id}") ==
+               MapSet.new([ids.a_vista])
+    end
+
+    test "cliente: pelo cadastro, com quanto ele deve", %{
+      conn: conn,
+      gerente: gerente,
+      joana: joana,
+      cafe: cafe,
+      ids: ids
+    } do
+      # "ze" é o "Zé" já cadastrado: a venda não cria outro cliente.
+      {:ok, outro} =
+        Orders.register_order(
+          %{
+            items: [sale_item(cafe, 100)],
+            customer_name: "ze",
+            payment_due_on: Date.add(Core.Clock.today(), 2)
+          },
+          actor: joana
+        )
+
+      a_prazo = Ash.get!(Orders.Order, ids.a_prazo, authorize?: false)
+      assert outro.customer_id == a_prazo.customer_id
+      assert outro.customer_name == "Zé"
+
+      conn = log_in(conn, gerente)
+
+      assert ids(conn, "cliente=#{a_prazo.customer_id}") == MapSet.new([ids.a_prazo, outro.id])
+      assert ids(conn, "cliente=nao-e-uuid") |> MapSet.size() == 6
+
+      devido =
+        [a_prazo, outro]
+        |> Orders.sum_balance()
+        |> Decimal.to_float()
+
+      props =
+        inertia_props(get(conn, "/pedidos?cliente=#{a_prazo.customer_id}&pagamento=pendente"))
+
+      assert props.owed == %{orders: 2, total: devido}
+      assert props.filters.cliente == a_prazo.customer_id
+
+      # O vencido primeiro, depois quem deve, quem quitou no fim.
+      assert [
+               %{name: "Ana", overdueOrders: 1},
+               %{name: "Zé", openOrders: 2, overdueOrders: 0},
+               %{name: "Lia", openOrders: 0}
+             ] = props.options.customers
+
+      assert inertia_props(get(conn, "/pedidos?cliente=#{a_prazo.customer_id}")).owed == nil
+    end
+
+    test "período pelo dia da loja, e valor que não existe é ignorado", %{
+      conn: conn,
+      gerente: gerente,
+      ids: ids
+    } do
+      conn = log_in(conn, gerente)
+      today = Date.to_iso8601(Core.Clock.today())
+      ontem = Date.to_iso8601(Date.add(Core.Clock.today(), -1))
+
+      assert MapSet.size(ids(conn, "de=#{today}&ate=#{today}")) == 5
+      assert ids(conn, "de=#{ontem}&ate=#{ontem}") == MapSet.new()
+      assert MapSet.size(ids(conn, "situacao=talvez&produto=nao-e-uuid")) == 5
+    end
+
+    test "pago e depois cancelado não conta como pago", %{conn: conn, gerente: gerente, ids: ids} do
+      pago = Ash.get!(Orders.Order, ids.pago, authorize?: false)
+      {:ok, _} = Orders.cancel_order(pago, %{}, actor: gerente)
+
+      assert ids(log_in(conn, gerente), "pagamento=pagos") == MapSet.new()
+    end
+
+    test "quem gerencia pedidos vê quem vendeu cada um", %{
+      conn: conn,
+      gerente: gerente,
+      ids: ids
+    } do
+      orders = inertia_props(get(log_in(conn, gerente), ~p"/pedidos")).orders
+      vendedor = Map.new(orders, &{&1.id, &1.userName})
+
+      assert vendedor[ids.a_vista] == "Joana"
+      assert vendedor[ids.pago] == "Pedro"
+    end
+
+    test "funcionário comum não filtra por vendedor: vê os seus", %{
+      conn: conn,
+      joana: joana,
+      ids: ids
+    } do
+      outro = user_fixture()
+      conn = log_in(conn, joana)
+
+      assert ids(conn, "vendedor=#{outro.id}") == MapSet.new([ids.a_vista, ids.a_prazo])
+      assert %{options: %{sellers: []}} = inertia_props(get(conn, ~p"/pedidos"))
     end
   end
 end

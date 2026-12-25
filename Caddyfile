@@ -6,5 +6,12 @@
 	# O Caddy manda `X-Forwarded-Proto: https`, que é o que o `force_ssl` do
 	# Phoenix lê (`rewrite_on: [:x_forwarded_proto]`) para não entrar em laço
 	# de redirecionamento.
-	reverse_proxy app:4000
+	#
+	# Pelo nome do container, não por `app`: com mais de uma loja na mesma
+	# rede, `app` resolveria para o container de qualquer uma delas.
+	reverse_proxy h_stock:4000
 }
+
+# As outras lojas, um arquivo cada (`<domínio> { reverse_proxy h_stock_<loja>:4000 }`),
+# escritos pelo `deploy.sh`. Sem nenhum, o glob não acha nada e segue.
+import /etc/caddy/lojas/*.caddy

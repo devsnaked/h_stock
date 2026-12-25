@@ -33,6 +33,9 @@ defmodule Web.Router do
     # Estar logado não basta: o conteúdo só abre com o 2FA ativo e validado
     # na última hora.
     plug Web.Plugs.RequireTotp
+    # O visualizador consulta e não altera: escrita e telas de formulário
+    # voltam com o aviso antes de chegar ao controller.
+    plug Web.Plugs.ReadOnly
   end
 
   pipeline :require_admin do
@@ -87,6 +90,9 @@ defmodule Web.Router do
     # `sign_out_route/1` também montaria um GET servido por uma LiveView do
     # ash_authentication_phoenix; aqui só o DELETE interessa.
     delete "/sign-out", AuthController, :sign_out
+
+    # Acompanhamento da entrega pelo cliente: o token do link é a autorização.
+    get "/acompanhar/:token", TrackingController, :show
   end
 
   # O app do entregador.
@@ -126,6 +132,9 @@ defmodule Web.Router do
     # O log de auditoria. Fica no mesmo escopo da equipe porque tem a mesma
     # régua: é do administrador e de mais ninguém.
     get "/auditoria", AuditController, :index
+
+    # O que se pagou por um produto abate do faturamento: é do administrador.
+    post "/produtos/:id/pagamentos", ProductController, :register_payment
   end
 
   # A análise da loja. Fica sozinha porque é a única tela de balcão com
@@ -148,9 +157,21 @@ defmodule Web.Router do
     post "/pedidos", OrderController, :create
     post "/pedidos/:id/cancelar", OrderController, :cancel
     post "/pedidos/:id/entregador", OrderController, :assign_driver
-    post "/pedidos/:id/pagamento", OrderController, :mark_paid
     get "/pedidos/:id/editar", OrderController, :edit
     put "/pedidos/:id", OrderController, :update
+    # Fechar o pedido: a policy restringe a quem gerencia pedidos.
+    post "/pedidos/:id/finalizar", OrderController, :finalize
+    # Comprovantes de pagamento: a policy restringe a quem gerencia pedidos.
+    post "/pedidos/:id/comprovantes", OrderReceiptController, :create
+    get "/pedidos/:id/comprovantes/:receipt_id", OrderReceiptController, :show
+    delete "/pedidos/:id/comprovantes/:receipt_id", OrderReceiptController, :delete
+
+    # Clientes: todos do balcão leem; cadastrar e corrigir aqui é do gestor
+    # de pedidos (policy do `Customer`) — quem vende cadastra na venda.
+    get "/clientes", CustomerController, :index
+    post "/clientes", CustomerController, :create
+    get "/clientes/:id", CustomerController, :show
+    put "/clientes/:id", CustomerController, :update
 
     get "/produtos", ProductController, :index
     get "/produtos/:id", ProductController, :show
@@ -169,6 +190,10 @@ defmodule Web.Router do
     post "/seguranca/2fa", SecurityController, :start
     post "/seguranca/2fa/confirmar", SecurityController, :confirm
     post "/seguranca/2fa/desligar", SecurityController, :disable
+
+    # Notificações no celular (Web Push), aparelho por aparelho.
+    post "/seguranca/notificacoes", PushSubscriptionController, :create
+    delete "/seguranca/notificacoes", PushSubscriptionController, :delete
   end
 
   # Enable LiveDashboard and Swoosh mailbox preview in development

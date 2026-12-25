@@ -23,8 +23,33 @@ defmodule Web.Plugs.SetCurrentUser do
     # em toda resposta deixa o front sempre com o valor atual — a `<meta>`
     # renderizada no boot fica velha depois da primeira navegação SPA.
     |> assign_prop(:csrfToken, Plug.CSRFProtection.get_csrf_token())
+    |> share_realtime(conn.assigns[:current_user])
     |> share_flash()
   end
+
+  # Tempo real (`Web.UserSocket`): o token só existe para quem já passou pelo
+  # login inteiro — este plug só tem `current_user` depois do segundo fator.
+  # Para o entregador vai junto se há pedido com ele a caminho: é o que liga
+  # o GPS do celular dele, em qualquer tela do app.
+  defp share_realtime(conn, nil), do: conn
+
+  defp share_realtime(conn, user) do
+    conn
+    |> assign_prop(:socketToken, Web.UserSocket.token(user))
+    |> assign_prop(:delivering, delivering?(user))
+  end
+
+  defp delivering?(%{role: :driver, id: id}) do
+    require Ash.Query
+
+    Core.Orders.Order
+    |> Ash.Query.filter(
+      driver_id == ^id and status == :completed and delivery_status == :out_for_delivery
+    )
+    |> Ash.exists?(authorize?: false)
+  end
+
+  defp delivering?(_user), do: false
 
   # As flash messages só existem no fim do pipeline (um controller pode
   # colocá-las depois deste plug), por isso a leitura vai no before_send.

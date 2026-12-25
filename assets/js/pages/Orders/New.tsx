@@ -17,11 +17,17 @@ import {
 } from "@/components/ui/select";
 import { AddressPicker } from "@/components/AddressPicker";
 import { PaymentFields } from "@/components/PaymentFields";
-import { ProductPicker, previewDiscount, type CartItem } from "@/components/ProductPicker";
+import { PaymentMethodPicker } from "@/components/PaymentMethodPicker";
+import type { PaymentMethod } from "@/types";
+import { ProductPicker, cartKey, previewDiscount, type CartItem } from "@/components/ProductPicker";
+import { Badge } from "@/components/ui/badge";
+import { useAuth } from "@/hooks/useAuth";
 import { toast } from "@/components/ui/sonner";
 import { dateLabel, money, parseNumber, unitPrice, weight } from "@/lib/format";
 import { fieldErrors } from "@/lib/errors";
-import type { DiscountType, Driver, Product, Unit } from "@/types";
+import { cn } from "@/lib/utils";
+import type { CustomerOption, DiscountType, Driver, Product, Unit } from "@/types";
+import { CustomerPicker } from "@/components/CustomerPicker";
 
 // O Radix não aceita `value=""` num item de Select (string vazia é o estado
 // "sem seleção"), então "sem entregador" precisa de um valor próprio.
@@ -33,13 +39,18 @@ type Props = {
   drivers: Driver[];
   /** Hoje no fuso da loja: o vencimento da venda a prazo parte daqui. */
   today: string;
+  /** O cadastro de clientes, quem deve primeiro. */
+  customers: CustomerOption[];
 };
 
-export default function NewOrder({ products, drivers, today }: Props) {
+export default function NewOrder({ products, drivers, today, customers }: Props) {
   const [cart, setCart] = React.useState<CartItem[]>([]);
+  const { managesStock } = useAuth();
 
   const form = useForm({
-    items: [] as { product_id: string; batch_id: string; quantity: string; unit: Unit }[],
+    // Cliente do cadastro pelo id; cliente novo vai pelo nome (id vazio) e o
+    // servidor cadastra dentro da mesma transação do pedido.
+    customer_id: "",
     customer_name: "",
     note: "",
     discount_type: "none" as DiscountType,
@@ -56,23 +67,57 @@ export default function NewOrder({ products, drivers, today }: Props) {
     delivery_lat: "",
     delivery_lon: "",
     // À vista por padrão: é o fluxo comum. A prazo leva o dia combinado com
-    // o cliente, e o pedido fica em aberto até alguém dar baixa.
+    // o cliente, e o pedido fica em aberto até alguém dar baixa. A entrada é
+    // a parte que o cliente já paga agora; o resto vence no dia combinado.
     on_credit: false,
     payment_due_on: "",
+    down_payment: "",
+    // Sem padrão de propósito: é o que decide se a finalização pede
+    // comprovante, e um "Dinheiro" pré-marcado passaria sem ninguém escolher.
+    payment_method: "" as PaymentMethod | "",
   });
   const { data, setData, post, processing } = form;
   const errors = fieldErrors(form.errors);
 
-  const subtotal = cart.reduce((acc, item) => acc + item.total, 0);
+  // "Custo" no desconto: o pedido inteiro sai pelo valor de custo de cada
+  // produto (o mínimo da faixa), em vez de um desconto sobre o total. É o
+  // atalho "pelo custo" aplicado a todas as linhas — desconto como os outros,
+  // e de qualquer um que vende.
+  const [allAtCost, setAllAtCost] = React.useState(false);
+
+  const minimumOf = (item: CartItem) =>
+    products.find((product) => product.id === item.productId)?.minPricePerGram ?? null;
+
+  const priceOf = (item: CartItem) =>
+    allAtCost ? (minimumOf(item) ?? item.pricePerGram) : item.pricePerGram;
+
+  // Produto cadastrado antes da faixa não tem valor de custo: não há como
+  // vendê-lo "pelo custo", e o servidor recusaria.
+  const withoutMinimum = allAtCost
+    ? [...new Set(cart.filter((item) => minimumOf(item) === null).map((item) => item.name))]
+    : [];
+
+  const subtotal = cart.reduce((acc, item) => acc + item.grams * priceOf(item), 0);
   const discount = previewDiscount(subtotal, data.discount_type, data.discount_value);
   const total = Math.max(subtotal - discount, 0);
 
+  // A prazo, a entrada sai agora e o resto vence no dia combinado. Prévia:
+  // o servidor refaz e confere (entrada menor que o total).
+  const downPayment = data.on_credit ? (parseNumber(data.down_payment) ?? 0) : 0;
+  const downPaymentTooBig = downPayment > 0 && downPayment >= total - 0.005;
+
+  // O piso do desconto, como o servidor confere: o total não fica abaixo da
+  // soma dos valores de custo. Produto sem valor de custo não entra.
+  const floor = cart.reduce((acc, item) => acc + item.grams * (minimumOf(item) ?? 0), 0);
+  const maxDiscount = Math.max(subtotal - floor, 0);
+  const discountTooBig = discount > maxDiscount + 0.005;
+
   const addItem = (item: CartItem) => {
-    // Mesmo lote duas vezes vira uma linha só — é o que o servidor faz ao
-    // validar o estoque, então a tela precisa mostrar o mesmo. Lotes
-    // diferentes ficam separados: custaram preços diferentes.
+    // Mesmo lote ao mesmo preço vira uma linha só — é o que o servidor faz,
+    // então a tela precisa mostrar o mesmo. Lotes diferentes, ou o mesmo lote
+    // a outro preço, ficam separados.
     const next = [...cart];
-    const existing = next.findIndex((entry) => entry.batchId === item.batchId);
+    const existing = next.findIndex((entry) => cartKey(entry) === cartKey(item));
 
     if (existing >= 0) {
       const grams = next[existing].grams + item.grams;
@@ -82,27 +127,9 @@ export default function NewOrder({ products, drivers, today }: Props) {
     }
 
     setCart(next);
-    syncItems(next);
   };
 
-  const removeItem = (batchId: string) => {
-    const next = cart.filter((item) => item.batchId !== batchId);
-    setCart(next);
-    syncItems(next);
-  };
-
-  // O carrinho é a fonte da verdade da tela; `data.items` é só o que vai no
-  // POST — em gramas, para o servidor não precisar refazer a conversão.
-  const syncItems = (items: CartItem[]) =>
-    setData(
-      "items",
-      items.map((item) => ({
-        product_id: item.productId,
-        batch_id: item.batchId,
-        quantity: String(item.grams),
-        unit: "g" as Unit,
-      })),
-    );
+  const removeItem = (key: string) => setCart(cart.filter((item) => cartKey(item) !== key));
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -112,10 +139,48 @@ export default function NewOrder({ products, drivers, today }: Props) {
       return;
     }
 
+    if (withoutMinimum.length > 0) {
+      toast.error(`Sem valor de custo cadastrado: ${withoutMinimum.join(", ")}.`);
+      return;
+    }
+
+    if (discountTooBig) {
+      toast.error(`O desconto passa do valor de custo dos produtos: até ${money(maxDiscount)}.`);
+      return;
+    }
+
+    if (data.payment_method === "") {
+      toast.error("Escolha como o cliente paga.");
+      return;
+    }
+
     if (data.on_credit && data.payment_due_on === "") {
       toast.error("Escolha o dia do pagamento da venda a prazo.");
       return;
     }
+
+    if (downPaymentTooBig) {
+      toast.error("A entrada precisa ser menor que o total; pago tudo agora, é à vista.");
+      return;
+    }
+
+    // O carrinho é a fonte da verdade da tela; os itens vão em gramas, para
+    // o servidor não refazer a conversão. O preço escolhido vai como foi
+    // digitado, na unidade do produto: o servidor converte em decimal, sem a
+    // imprecisão da conta em ponto flutuante. Pelo custo, preço nenhum: o
+    // servidor lê o valor de custo do produto.
+    form.transform((current) => ({
+      ...current,
+      items: cart.map((item) => ({
+        product_id: item.productId,
+        batch_id: item.batchId,
+        quantity: String(item.grams),
+        unit: "g" as Unit,
+        at_cost: allAtCost || item.atCost,
+        price: allAtCost ? null : item.price,
+        price_unit: item.priceUnit,
+      })),
+    }));
 
     post("/pedidos");
   };
@@ -123,7 +188,7 @@ export default function NewOrder({ products, drivers, today }: Props) {
   return (
     <AppLayout title="Novo pedido" back="/pedidos">
       <form className="space-y-4" onSubmit={submit}>
-        <ProductPicker products={products} onAdd={addItem} />
+        <ProductPicker products={products} choosesPrice={managesStock} onAdd={addItem} />
 
         <Card>
           <CardHeader>
@@ -139,24 +204,27 @@ export default function NewOrder({ products, drivers, today }: Props) {
             ) : (
               <ul className="divide-y divide-border">
                 {cart.map((item) => (
-                  <li key={item.batchId} className="flex items-center gap-3 py-3">
+                  <li key={cartKey(item)} className="flex items-center gap-3 py-3">
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium">{item.name}</p>
                       <p className="truncate text-xs text-muted-foreground">
-                        {weight(item.grams)} × {unitPrice(item.pricePerGram)}/g ·{" "}
+                        {weight(item.grams)} × {unitPrice(priceOf(item))}/g ·{" "}
                         {item.batchLabel}
                       </p>
+                      {(item.atCost || (allAtCost && minimumOf(item) !== null)) && (
+                        <Badge variant="outline">pelo custo</Badge>
+                      )}
                     </div>
 
                     <span className="shrink-0 text-sm font-semibold tabular-nums">
-                      {money(item.total)}
+                      {money(item.grams * priceOf(item))}
                     </span>
 
                     <Button
                       variant="ghost"
                       size="icon"
                       className="shrink-0 text-muted-foreground hover:text-destructive"
-                      onClick={() => removeItem(item.batchId)}
+                      onClick={() => removeItem(cartKey(item))}
                       aria-label={`Remover ${item.name}`}
                     >
                       <Trash2 className="size-4" />
@@ -177,10 +245,14 @@ export default function NewOrder({ products, drivers, today }: Props) {
             <CardTitle className="text-sm">Desconto</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div role="group" aria-label="Tipo de desconto" className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
+            <div
+              role="group"
+              aria-label="Tipo de desconto"
+              className="grid grid-cols-4 gap-1 rounded-lg bg-muted p-1"
+            >
               {(
                 [
-                  ["none", "Sem desconto"],
+                  ["none", "Nenhum"],
                   ["percent", "%"],
                   ["amount", "R$"],
                 ] as const
@@ -188,7 +260,8 @@ export default function NewOrder({ products, drivers, today }: Props) {
                 <button
                   key={value}
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    setAllAtCost(false);
                     // Trocar % por R$ zera o campo: "10" quer dizer coisas
                     // muito diferentes nos dois, e aproveitar o número
                     // anterior daria um desconto que ninguém pediu.
@@ -196,11 +269,11 @@ export default function NewOrder({ products, drivers, today }: Props) {
                       ...current,
                       discount_type: value,
                       discount_value: "",
-                    }))
-                  }
-                  aria-pressed={data.discount_type === value}
+                    }));
+                  }}
+                  aria-pressed={!allAtCost && data.discount_type === value}
                   className={
-                    data.discount_type === value
+                    !allAtCost && data.discount_type === value
                       ? "h-9 rounded-md bg-card text-sm font-medium shadow-sm"
                       : "h-9 rounded-md text-sm font-medium text-muted-foreground"
                   }
@@ -208,13 +281,58 @@ export default function NewOrder({ products, drivers, today }: Props) {
                   {label}
                 </button>
               ))}
+
+              <button
+                type="button"
+                onClick={() => {
+                  // Pelo custo já é o preço mínimo: desconto por cima disso
+                  // seria vender abaixo do que o produto pode sair.
+                  setAllAtCost(true);
+                  setData((current) => ({
+                    ...current,
+                    discount_type: "none",
+                    discount_value: "",
+                  }));
+                }}
+                aria-pressed={allAtCost}
+                className={
+                  allAtCost
+                    ? "h-9 rounded-md bg-card text-sm font-medium shadow-sm"
+                    : "h-9 rounded-md text-sm font-medium text-muted-foreground"
+                }
+              >
+                Custo
+              </button>
             </div>
+
+            {allAtCost && (
+              <p className="text-xs text-muted-foreground">
+                Todos os itens saem pelo valor de custo do produto, o mínimo da faixa.
+              </p>
+            )}
+
+            {withoutMinimum.length > 0 && (
+              <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-foreground">
+                Sem valor de custo cadastrado: {withoutMinimum.join(", ")}. Cadastre no produto
+                ou tire o item.
+              </p>
+            )}
 
             {data.discount_type !== "none" && (
               <Field
                 label={data.discount_type === "percent" ? "Porcentagem" : "Valor em reais"}
                 htmlFor="discount_value"
-                error={errors.discount_value}
+                error={
+                  errors.discount_value ??
+                  (discountTooBig
+                    ? `O desconto passa do valor de custo dos produtos: até ${money(maxDiscount)}.`
+                    : undefined)
+                }
+                hint={
+                  floor > 0 && cart.length > 0
+                    ? `Até ${money(maxDiscount)}: o total não fica abaixo do valor de custo.`
+                    : undefined
+                }
               >
                 {data.discount_type === "amount" ? (
                   <MoneyInput
@@ -240,14 +358,23 @@ export default function NewOrder({ products, drivers, today }: Props) {
           <CardHeader>
             <CardTitle className="text-sm">Pagamento</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-4">
+            <PaymentMethodPicker
+              value={data.payment_method}
+              onChange={(method) => setData("payment_method", method)}
+              error={errors.payment_method}
+            />
             <PaymentFields
               today={today}
               onCredit={data.on_credit}
               dueOn={data.payment_due_on}
+              downPayment={data.down_payment}
+              total={total}
               error={errors.payment_due_on}
+              downPaymentError={errors.down_payment}
               onCreditChange={(value) => setData("on_credit", value)}
               onDueOnChange={(value) => setData("payment_due_on", value)}
+              onDownPaymentChange={(value) => setData("down_payment", value)}
             />
           </CardContent>
         </Card>
@@ -256,15 +383,28 @@ export default function NewOrder({ products, drivers, today }: Props) {
           <CardContent className="space-y-4 p-4">
             <Field
               label="Cliente"
-              htmlFor="customer_name"
-              hint={data.on_credit ? "Obrigatório na venda a prazo: é quem vai pagar." : "Opcional."}
-              error={errors.customer_name}
+              htmlFor="customer_id"
+              hint={
+                data.on_credit
+                  ? "Obrigatório: na venda a prazo é quem vai pagar."
+                  : "Obrigatório. Não achou? Digite o nome para cadastrar."
+              }
+              error={errors.customer_id ?? errors.customer_name}
             >
-              <Input
-                id="customer_name"
-                value={data.customer_name}
-                onChange={(e) => setData("customer_name", e.target.value)}
-                placeholder="Nome de quem está comprando"
+              <CustomerPicker
+                id="customer_id"
+                customers={customers}
+                value={{
+                  customerId: data.customer_id || null,
+                  newName: data.customer_id ? null : data.customer_name || null,
+                }}
+                onChange={({ customerId, newName }) =>
+                  setData((current) => ({
+                    ...current,
+                    customer_id: customerId ?? "",
+                    customer_name: newName ?? "",
+                  }))
+                }
               />
             </Field>
 
@@ -369,13 +509,19 @@ export default function NewOrder({ products, drivers, today }: Props) {
               <dt>Total</dt>
               <dd className="tabular-nums">{money(total)}</dd>
             </div>
+            {downPayment > 0 && (
+              <div className="flex justify-between text-muted-foreground">
+                <dt>Entrada agora</dt>
+                <dd className="tabular-nums">{money(downPayment)}</dd>
+              </div>
+            )}
             {data.on_credit && (
               <div className="flex justify-between text-muted-foreground">
                 <dt>A prazo</dt>
                 <dd className="tabular-nums">
                   {data.payment_due_on === ""
                     ? "escolha o dia"
-                    : `vence ${dateLabel(data.payment_due_on)}`}
+                    : `${money(Math.max(total - downPayment, 0))} vence ${dateLabel(data.payment_due_on)}`}
                 </dd>
               </div>
             )}

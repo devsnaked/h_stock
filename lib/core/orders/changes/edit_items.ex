@@ -1,20 +1,25 @@
 defmodule Core.Orders.Changes.EditItems do
   @moduledoc """
-  Troca os itens de um pedido já registrado: muda o peso de uma linha, tira
-  uma linha, inclui uma nova — e o estoque acompanha, lote a lote.
+  Troca os itens de um pedido já registrado: muda o peso de uma linha, passa
+  a linha a (ou tira do) preço de custo, tira uma linha, inclui uma nova — e o
+  estoque acompanha, lote a lote.
 
   O argumento `items` é a lista **final** do pedido. Cada entrada é uma das
   duas:
 
-    * `%{id: item_id, grams: g}` — linha que já estava no pedido, com o peso
-      que deve ficar. Linha que não vem na lista sai do pedido.
-    * `%{product_id: p, batch_id: b, grams: g}` — linha nova.
+    * `%{id: item_id, grams: g, at_cost: bool}` — linha que já estava no
+      pedido, com o peso que deve ficar. Linha que não vem na lista sai do
+      pedido.
+    * `%{product_id: p, batch_id: b, grams: g, at_cost: bool}` — linha nova.
 
-  **Preço e custo continuam congelados.** Linha que já existia guarda o preço
-  e o custo da venda; só o peso muda, e os totais dela acompanham. Linha nova
-  copia o preço do produto e o custo do lote de agora, como na venda. Lote que
-  já estava no pedido continua sendo **a mesma linha** (com o preço dela): o
-  pedido nunca tem duas linhas do mesmo lote, como no registro.
+  **Preço e custo continuam congelados.** Linha que já existia guarda o custo
+  da venda e, enquanto não muda de modo, o preço da venda; só o peso muda, e
+  os totais dela acompanham. Linha que passa a ser **pelo custo** cobra o
+  custo congelado dela; linha que deixa de ser volta ao preço do produto **de
+  agora** (o de tabela daquele dia não foi guardado: ela foi vendida pelo
+  custo). Linha nova copia o preço do produto e o custo do lote de agora, como
+  na venda. Lote que já estava no pedido, no mesmo modo, continua sendo **a
+  mesma linha** (com o preço dela), como no registro.
 
   **O estoque anda junto, no mesmo lote.** Peso que sai do pedido volta ao lote
   de onde saiu (`return_stock`); peso que entra sai do lote escolhido
@@ -71,7 +76,7 @@ defmodule Core.Orders.Changes.EditItems do
          {:ok, targets, additions} <- assign(entries, existing),
          {:ok, plan} <- build_plan(existing, targets, additions) do
       cond do
-        plan.removals == [] and plan.resizes == [] and plan.creations == [] ->
+        plan.removals == [] and plan.revisions == [] and plan.creations == [] ->
           changeset
 
         order.paid_at != nil ->
@@ -94,15 +99,24 @@ defmodule Core.Orders.Changes.EditItems do
       id = item[:id] || item["id"]
       product_id = item[:product_id] || item["product_id"]
       batch_id = item[:batch_id] || item["batch_id"]
+      at_cost = BuildOrder.at_cost?(item)
 
-      case to_decimal(item[:grams] || item["grams"]) do
-        {:ok, grams} ->
+      case {to_decimal(item[:grams] || item["grams"]),
+            optional_decimal(item[:price_per_gram] || item["price_per_gram"])} do
+        {:error, _} ->
+          {:halt, {:error, "peso inválido"}}
+
+        {_, :error} ->
+          {:halt, {:error, "preço inválido"}}
+
+        {{:ok, grams}, {:ok, price}} ->
           cond do
             not Decimal.positive?(grams) ->
               {:halt, {:error, "o peso precisa ser maior que zero"}}
 
             id != nil ->
-              {:cont, {:ok, [{:existing, id, grams} | acc]}}
+              {:cont,
+               {:ok, [{:existing, id, %{grams: grams, at_cost: at_cost, price: price}} | acc]}}
 
             product_id == nil ->
               {:halt, {:error, "item sem produto"}}
@@ -111,11 +125,9 @@ defmodule Core.Orders.Changes.EditItems do
               {:halt, {:error, "escolha de qual lote sai cada item"}}
 
             true ->
-              {:cont, {:ok, [{:new, product_id, batch_id, grams} | acc]}}
+              entry = %{grams: grams, at_cost: at_cost, price: price}
+              {:cont, {:ok, [{:new, product_id, batch_id, entry} | acc]}}
           end
-
-        :error ->
-          {:halt, {:error, "peso inválido"}}
       end
     end)
     |> case do
@@ -125,60 +137,87 @@ defmodule Core.Orders.Changes.EditItems do
     end
   end
 
-  # Para cada linha existente, o peso que deve ficar; e as linhas novas, já
-  # agrupadas por lote. Lote que já está no pedido soma na linha dele.
+  # Para cada linha existente, o peso, o modo e o preço que devem ficar; e as
+  # linhas novas, já agrupadas por lote, modo e preço. Lote que já está no
+  # pedido no mesmo modo — e sem preço diferente pedido — soma na linha dele.
   defp assign(entries, existing) do
     by_id = Map.new(existing, &{&1.id, &1})
-    by_batch = existing |> Enum.reject(&is_nil(&1.batch_id)) |> Map.new(&{&1.batch_id, &1})
 
     Enum.reduce_while(entries, {:ok, %{}, %{}}, fn
-      {:existing, id, grams}, {:ok, targets, additions} ->
+      {:existing, id, entry}, {:ok, targets, additions} ->
         if Map.has_key?(by_id, id) do
-          {:cont, {:ok, add(targets, id, grams), additions}}
+          {:cont, {:ok, target(targets, id, entry), additions}}
         else
           {:halt, {:error, "item não pertence a este pedido"}}
         end
 
-      {:new, product_id, batch_id, grams}, {:ok, targets, additions} ->
-        case Map.fetch(by_batch, batch_id) do
-          {:ok, %{product_id: ^product_id} = item} ->
-            {:cont, {:ok, add(targets, item.id, grams), additions}}
+      {:new, product_id, batch_id, entry}, {:ok, targets, additions} ->
+        case Enum.find(existing, &same_line?(&1, batch_id, entry)) do
+          %{product_id: ^product_id} = item ->
+            {:cont, {:ok, target(targets, item.id, %{entry | price: nil}), additions}}
 
-          {:ok, _other_product} ->
+          %{} ->
             {:halt, {:error, "o lote escolhido não é desse produto"}}
 
-          :error ->
-            {:cont, {:ok, targets, add(additions, {product_id, batch_id}, grams)}}
+          nil ->
+            key =
+              {product_id, batch_id, entry.at_cost, entry.price && Decimal.normalize(entry.price)}
+
+            {:cont,
+             {:ok, targets,
+              Map.update(additions, key, entry.grams, &Decimal.add(&1, entry.grams))}}
         end
     end)
   end
 
-  defp build_plan(existing, targets, additions) do
-    zero = Decimal.new(0)
+  defp same_line?(item, batch_id, entry) do
+    item.batch_id == batch_id and item.at_cost == entry.at_cost and
+      (entry.price == nil or Decimal.equal?(entry.price, item.price_per_gram))
+  end
 
+  defp target(targets, id, entry) do
+    Map.update(targets, id, entry, fn current ->
+      %{
+        entry
+        | grams: Decimal.add(current.grams, entry.grams),
+          price: entry.price || current.price
+      }
+    end)
+  end
+
+  defp build_plan(existing, targets, additions) do
     {removals, kept} =
       existing
-      |> Enum.map(&{&1, Map.get(targets, &1.id, zero)})
-      |> Enum.split_with(fn {_item, target} -> Decimal.equal?(target, 0) end)
+      |> Enum.map(&{&1, Map.get(targets, &1.id)})
+      |> Enum.split_with(fn {_item, target} -> target == nil end)
 
-    resizes = Enum.reject(kept, fn {item, target} -> Decimal.equal?(item.grams, target) end)
-    increases = Enum.filter(resizes, fn {item, target} -> Decimal.gt?(target, item.grams) end)
+    revisions =
+      Enum.reject(kept, fn {item, target} ->
+        Decimal.equal?(item.grams, target.grams) and item.at_cost == target.at_cost and
+          (target.price == nil or Decimal.equal?(target.price, item.price_per_gram))
+      end)
 
+    increases =
+      Enum.filter(revisions, fn {item, target} -> Decimal.gt?(target.grams, item.grams) end)
+
+    # O preço novo é conferido contra a faixa do produto de agora, e o piso
+    # do desconto usa o valor de custo de todos os que ficam no pedido.
     product_ids =
-      Enum.map(additions, fn {{product_id, _}, _} -> product_id end) ++
-        Enum.map(increases, fn {item, _} -> item.product_id end)
+      Enum.map(additions, fn {{product_id, _, _, _}, _} -> product_id end) ++
+        Enum.map(kept, fn {item, _} -> item.product_id end)
 
     batch_ids =
-      Enum.map(additions, fn {{_, batch_id}, _} -> batch_id end) ++
+      Enum.map(additions, fn {{_, batch_id, _, _}, _} -> batch_id end) ++
         Enum.map(increases, fn {item, _} -> item.batch_id end)
 
     products = load(Product, product_ids)
     batches = load(Batch, batch_ids)
 
-    with :ok <- check_unbatched(resizes, removals),
+    with :ok <- check_unbatched(revisions, removals),
          :ok <- check_increases(increases, products),
+         {:ok, revised} <- revise_all(revisions, products),
          {:ok, creations} <- creations(additions, products, batches),
-         :ok <- check_stock(resizes, creations, batches) do
+         :ok <- check_stock(revisions, creations, batches) do
       if kept == [] and creations == [] do
         {:error, "o pedido precisa de ao menos um item"}
       else
@@ -186,12 +225,36 @@ defmodule Core.Orders.Changes.EditItems do
          %{
            before: existing,
            removals: Enum.map(removals, fn {item, _} -> item end),
-           resizes: resizes,
-           kept: kept,
-           creations: creations
+           revisions:
+             Enum.map(revisions, fn {item, _} -> {item, Map.fetch!(revised, item.id)} end),
+           kept:
+             Enum.map(kept, fn {item, _} ->
+               {item, Map.get_lazy(revised, item.id, fn -> as_is(item) end)}
+             end),
+           creations: creations,
+           products: products
          }}
       end
     end
+  end
+
+  defp revise_all(revisions, products) do
+    Enum.reduce_while(revisions, {:ok, %{}}, fn {item, target}, {:ok, acc} ->
+      case revised(item, target, products) do
+        {:ok, line} -> {:cont, {:ok, Map.put(acc, item.id, line)}}
+        {:error, message} -> {:halt, {:error, message}}
+      end
+    end)
+  end
+
+  defp as_is(item) do
+    %{
+      grams: item.grams,
+      price_per_gram: item.price_per_gram,
+      at_cost: item.at_cost,
+      total: item.total,
+      total_cost: item.total_cost
+    }
   end
 
   defp load(_resource, []), do: %{}
@@ -206,13 +269,14 @@ defmodule Core.Orders.Changes.EditItems do
   end
 
   # Linha sem lote não tem para onde devolver nem de onde tirar.
-  defp check_unbatched(resizes, removals) do
+  defp check_unbatched(revisions, removals) do
     touched =
-      Enum.map(resizes, fn {item, _} -> item end) ++ Enum.map(removals, fn {item, _} -> item end)
+      for({item, target} <- revisions, not Decimal.equal?(item.grams, target.grams), do: item) ++
+        Enum.map(removals, fn {item, _} -> item end)
 
     case Enum.find(touched, &is_nil(&1.batch_id)) do
       nil -> :ok
-      item -> {:error, "#{item.product_name} não tem lote registrado e não pode mudar"}
+      item -> {:error, "#{item.product_name} não tem lote registrado e não pode mudar de peso"}
     end
   end
 
@@ -225,7 +289,8 @@ defmodule Core.Orders.Changes.EditItems do
   end
 
   defp creations(additions, products, batches) do
-    Enum.reduce_while(additions, {:ok, []}, fn {{product_id, batch_id}, grams}, {:ok, acc} ->
+    Enum.reduce_while(additions, {:ok, []}, fn {{product_id, batch_id, at_cost, price}, grams},
+                                               {:ok, acc} ->
       product = Map.get(products, product_id)
       batch = Map.get(batches, batch_id)
 
@@ -243,7 +308,13 @@ defmodule Core.Orders.Changes.EditItems do
           {:halt, {:error, "o lote #{batch.label} não é de #{product.name}"}}
 
         true ->
-          {:cont, {:ok, [BuildOrder.line(product, batch, grams) | acc]}}
+          case BuildOrder.price_for(product, at_cost, price) do
+            {:ok, price} ->
+              {:cont, {:ok, [BuildOrder.line(product, batch, grams, at_cost, price) | acc]}}
+
+            {:error, message} ->
+              {:halt, {:error, message}}
+          end
       end
     end)
     |> case do
@@ -252,14 +323,15 @@ defmodule Core.Orders.Changes.EditItems do
     end
   end
 
-  # O que cada lote precisa ceder a mais. Linha nova num lote é sempre lote
-  # que não estava no pedido, então não há devolução do mesmo lote para
-  # descontar.
-  defp check_stock(resizes, creations, batches) do
+  # O que cada lote precisa ceder a mais: o que as linhas que já estavam
+  # cresceram e o que as novas pedem, somado por lote — pelo custo e pelo
+  # preço saem da mesma prateleira. O que o pedido devolve não entra na
+  # conta: a checagem é a da venda, sobre o saldo que o lote tem agora.
+  defp check_stock(revisions, creations, batches) do
     increases =
-      for {item, target} <- resizes,
-          Decimal.gt?(target, item.grams),
-          do: {item.batch_id, Decimal.sub(target, item.grams)}
+      for {item, target} <- revisions,
+          Decimal.gt?(target.grams, item.grams),
+          do: {item.batch_id, Decimal.sub(target.grams, item.grams)}
 
     news = Enum.map(creations, &{&1.batch_id, &1.grams})
 
@@ -276,46 +348,85 @@ defmodule Core.Orders.Changes.EditItems do
     end)
   end
 
-  defp apply_totals(changeset, order, plan) do
-    kept =
-      Enum.map(plan.kept, fn {item, target} ->
-        if Decimal.equal?(item.grams, target) do
-          %{total: item.total, total_cost: item.total_cost}
-        else
-          resized(item, target)
-        end
-      end)
+  # Como a linha fica: o peso pedido e o preço do modo pedido. A linha que
+  # passa a ser pelo custo vai ao valor de custo do produto de agora; a que
+  # continua pelo custo guarda o preço dela; preço pedido é conferido contra a
+  # faixa de agora; a que sai do custo sem preço pedido volta ao preço de
+  # venda de agora; o resto guarda o preço da venda. Totais refeitos.
+  #
+  # O preço de venda do dia (`list_price_per_gram`) acompanha o preço: linha
+  # reprecificada pela faixa de agora é medida contra o preço de venda de
+  # agora, senão o "abaixo do preço de venda" do painel compara com um preço
+  # que a linha já não segue.
+  defp revised(item, target, products) do
+    product = products[item.product_id]
 
-    lines = kept ++ plan.creations
+    priced =
+      cond do
+        target.at_cost and item.at_cost ->
+          {:ok, item.price_per_gram, item.list_price_per_gram}
+
+        target.at_cost ->
+          product |> BuildOrder.price_for(true, nil) |> with_list(product)
+
+        target.price != nil and not Decimal.equal?(target.price, item.price_per_gram) ->
+          product |> BuildOrder.price_for(false, target.price) |> with_list(product)
+
+        item.at_cost ->
+          {:ok, product.price_per_gram, product.price_per_gram}
+
+        true ->
+          {:ok, item.price_per_gram, item.list_price_per_gram}
+      end
+
+    with {:ok, price, list_price} <- priced do
+      {:ok,
+       %{
+         grams: target.grams,
+         price_per_gram: price,
+         list_price_per_gram: list_price,
+         at_cost: target.at_cost,
+         total: money(Decimal.mult(target.grams, price)),
+         total_cost: money(Decimal.mult(target.grams, item.cost_per_gram))
+       }}
+    end
+  end
+
+  defp with_list({:ok, price}, product), do: {:ok, price, product.price_per_gram}
+  defp with_list(error, _product), do: error
+
+  defp apply_totals(changeset, order, plan) do
+    lines = Enum.map(plan.kept, fn {_item, revised} -> revised end) ++ plan.creations
     subtotal = lines |> Enum.map(& &1.total) |> sum()
     cost_total = lines |> Enum.map(& &1.total_cost) |> sum()
     discount = BuildOrder.discount_total(subtotal, order.discount_type, order.discount_value)
 
-    changeset
-    |> Ash.Changeset.force_change_attribute(:subtotal, subtotal)
-    |> Ash.Changeset.force_change_attribute(:discount_total, discount)
-    |> Ash.Changeset.force_change_attribute(:total, Decimal.sub(subtotal, discount))
-    |> Ash.Changeset.force_change_attribute(:cost_total, cost_total)
-    |> Ash.Changeset.set_context(%{item_plan: describe(plan)})
-  end
+    floor_lines =
+      Enum.map(plan.kept, fn {item, revised} ->
+        %{product_id: item.product_id, grams: revised.grams}
+      end) ++
+        plan.creations
 
-  # Peso novo, preço e custo de sempre.
-  defp resized(item, grams) do
-    %{
-      grams: grams,
-      total: money(Decimal.mult(grams, item.price_per_gram)),
-      total_cost: money(Decimal.mult(grams, item.cost_per_gram))
-    }
+    case BuildOrder.check_discount_floor(floor_lines, plan.products, subtotal, discount) do
+      :ok ->
+        changeset
+        |> Ash.Changeset.force_change_attribute(:subtotal, subtotal)
+        |> Ash.Changeset.force_change_attribute(:discount_total, discount)
+        |> Ash.Changeset.force_change_attribute(:total, Decimal.sub(subtotal, discount))
+        |> Ash.Changeset.force_change_attribute(:cost_total, cost_total)
+        |> Ash.Changeset.set_context(%{item_plan: describe(plan)})
+
+      {:error, message} ->
+        Ash.Changeset.add_error(changeset, field: :items, message: message)
+    end
   end
 
   defp describe(plan) do
     sentences =
-      Enum.map(plan.resizes, fn {item, target} ->
-        "#{line_label(item)}: #{Core.Audit.grams(item.grams)} → #{Core.Audit.grams(target)}"
-      end) ++
+      Enum.flat_map(plan.revisions, fn {item, revised} -> revision_sentences(item, revised) end) ++
         Enum.map(
           plan.creations,
-          &"Item incluído: #{line_label(&1)}, #{Core.Audit.grams(&1.grams)}"
+          &"Item incluído: #{line_label(&1)}, #{Core.Audit.grams(&1.grams)}#{modo(&1)}"
         ) ++
         Enum.map(
           plan.removals,
@@ -323,7 +434,7 @@ defmodule Core.Orders.Changes.EditItems do
         )
 
     after_lines =
-      Enum.map(plan.kept, fn {item, target} -> snapshot(%{item | grams: target}) end) ++
+      Enum.map(plan.kept, fn {item, revised} -> snapshot(Map.merge(item, revised)) end) ++
         Enum.map(plan.creations, &snapshot/1)
 
     Map.merge(plan, %{
@@ -333,6 +444,39 @@ defmodule Core.Orders.Changes.EditItems do
     })
   end
 
+  defp revision_sentences(item, revised) do
+    weight =
+      if Decimal.equal?(item.grams, revised.grams),
+        do: [],
+        else: [
+          "#{line_label(item)}: #{Core.Audit.grams(item.grams)} → #{Core.Audit.grams(revised.grams)}"
+        ]
+
+    mode =
+      cond do
+        item.at_cost != revised.at_cost and revised.at_cost ->
+          ["#{line_label(item)} passou a preço de custo (#{per_kg(revised.price_per_gram)})"]
+
+        item.at_cost != revised.at_cost ->
+          ["#{line_label(item)} voltou ao preço de venda (#{per_kg(revised.price_per_gram)})"]
+
+        not Decimal.equal?(item.price_per_gram, revised.price_per_gram) ->
+          [
+            "#{line_label(item)}: preço de #{per_kg(item.price_per_gram)} para #{per_kg(revised.price_per_gram)}"
+          ]
+
+        true ->
+          []
+      end
+
+    weight ++ mode
+  end
+
+  defp modo(%{at_cost: true}), do: ", a preço de custo"
+  defp modo(%{price_per_gram: price}), do: " a #{per_kg(price)}"
+
+  defp per_kg(price_per_gram), do: "#{Core.Audit.money(Decimal.mult(price_per_gram, 1000))}/kg"
+
   defp line_label(%{product_name: name, batch_label: nil}), do: name
   defp line_label(%{product_name: name, batch_label: label}), do: "#{name} (#{label})"
 
@@ -341,7 +485,8 @@ defmodule Core.Orders.Changes.EditItems do
       product_name: line.product_name,
       batch_label: line.batch_label,
       grams: to_string(line.grams),
-      price_per_gram: to_string(line.price_per_gram)
+      price_per_gram: to_string(line.price_per_gram),
+      at_cost: line.at_cost
     }
   end
 
@@ -355,21 +500,17 @@ defmodule Core.Orders.Changes.EditItems do
   # Devoluções primeiro, saídas depois: o lote nunca passa por um saldo que
   # não existe no meio do caminho.
   defp run(plan, order, context) do
-    reason = "Edição do pedido #{Core.Orders.code(order)}"
-    meta = %{reason: reason, order_id: order.id}
+    meta = %{reason: "Edição do pedido #{Core.Orders.code(order)}", order_id: order.id}
+
+    {growing, others} =
+      Enum.split_with(plan.revisions, fn {item, revised} ->
+        Decimal.gt?(revised.grams, item.grams)
+      end)
 
     steps =
       Enum.map(plan.removals, &{:remove_line, &1}) ++
-        for(
-          {item, target} <- plan.resizes,
-          Decimal.lt?(target, item.grams),
-          do: {:shrink, item, target}
-        ) ++
-        for(
-          {item, target} <- plan.resizes,
-          Decimal.gt?(target, item.grams),
-          do: {:grow, item, target}
-        ) ++
+        Enum.map(others, &{:revise, &1}) ++
+        Enum.map(growing, &{:revise, &1}) ++
         Enum.map(plan.creations, &{:new_line, &1})
 
     Enum.reduce_while(steps, {:ok, order}, fn step, ok ->
@@ -386,31 +527,26 @@ defmodule Core.Orders.Changes.EditItems do
     end
   end
 
-  defp step({:shrink, item, target}, _order, meta, context) do
-    with :ok <-
-           move(
-             :return_stock,
-             item.product_id,
-             Decimal.sub(item.grams, target),
-             item.batch_id,
-             meta,
-             context
-           ) do
-      resize(item, target)
-    end
-  end
+  defp step({:revise, {item, revised}}, _order, meta, context) do
+    delta = Decimal.sub(revised.grams, item.grams)
 
-  defp step({:grow, item, target}, _order, meta, context) do
-    with :ok <-
-           move(
-             :remove_stock,
-             item.product_id,
-             Decimal.sub(target, item.grams),
-             item.batch_id,
-             meta,
-             context
-           ) do
-      resize(item, target)
+    moved =
+      cond do
+        Decimal.positive?(delta) ->
+          move(:remove_stock, item.product_id, delta, item.batch_id, meta, context)
+
+        Decimal.negative?(delta) ->
+          move(:return_stock, item.product_id, Decimal.abs(delta), item.batch_id, meta, context)
+
+        true ->
+          :ok
+      end
+
+    with :ok <- moved do
+      item
+      |> Ash.Changeset.for_update(:revise, revised, authorize?: false)
+      |> Ash.update()
+      |> ok()
     end
   end
 
@@ -431,18 +567,9 @@ defmodule Core.Orders.Changes.EditItems do
     |> ok()
   end
 
-  defp resize(item, target) do
-    item
-    |> Ash.Changeset.for_update(:resize, resized(item, target), authorize?: false)
-    |> Ash.update()
-    |> ok()
-  end
-
   defp ok({:ok, _record}), do: :ok
   defp ok(:ok), do: :ok
   defp ok({:error, error}), do: {:error, error}
-
-  defp add(map, key, grams), do: Map.update(map, key, grams, &Decimal.add(&1, grams))
 
   defp to_decimal(%Decimal{} = value), do: {:ok, value}
   defp to_decimal(value) when is_integer(value), do: {:ok, Decimal.new(value)}
@@ -456,6 +583,9 @@ defmodule Core.Orders.Changes.EditItems do
   end
 
   defp to_decimal(_value), do: :error
+
+  defp optional_decimal(value) when value in [nil, ""], do: {:ok, nil}
+  defp optional_decimal(value), do: to_decimal(value)
 
   defp sum(values), do: Enum.reduce(values, Decimal.new(0), &Decimal.add/2)
   defp money(value), do: Decimal.round(value, 2)

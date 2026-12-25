@@ -22,6 +22,18 @@ defmodule Core.OrdersTest do
     )
   end
 
+  defp attach(order, actor, amount) do
+    Orders.attach_receipt(
+      %{
+        order_id: order.id,
+        filename: "pix.pdf",
+        content: "%PDF-1.4\n%%EOF",
+        amount: amount && Decimal.new(amount)
+      },
+      actor: actor
+    )
+  end
+
   describe "registro do pedido" do
     test "calcula item, subtotal e total, e dá baixa no estoque" do
       employee = user_fixture()
@@ -67,7 +79,9 @@ defmodule Core.OrdersTest do
 
     test "desconto em reais nunca passa do subtotal" do
       employee = user_fixture()
-      product = product_fixture(price_per_gram: "0.01", stock_grams: 5_000)
+
+      product =
+        product_fixture(price_per_gram: "0.01", min_price_per_gram: "0", stock_grams: 5_000)
 
       {:ok, order} =
         Orders.register_order(
@@ -420,44 +434,101 @@ defmodule Core.OrdersTest do
       assert {:error, %Ash.Error.Invalid{} = error} =
                a_prazo(employee, product, %{customer_name: nil})
 
-      assert Exception.message(error) =~ "nome do cliente"
+      assert Exception.message(error) =~ "precisa do cliente"
 
       assert {:ok, _order} =
                Orders.register_order(%{items: [sale_item(product, 100)]}, actor: employee)
     end
 
-    test "dar baixa marca o pagamento uma vez só", %{employee: employee, product: product} do
+    test "comprovantes com valor abatem o restante, e o que fecha a conta dá a baixa", %{
+      employee: employee,
+      product: product
+    } do
       {:ok, order} = a_prazo(employee, product)
+      owed = Orders.balance_due(order)
+      part = owed |> Decimal.div(3) |> Decimal.round(2)
 
-      {:ok, paid} = Orders.mark_paid(order, actor: employee)
-      assert paid.paid_at
+      order = pay(order, amount: part)
+      assert order.paid_at == nil
+      assert Decimal.equal?(order.amount_received, part)
+      assert Decimal.equal?(Orders.balance_due(order), Decimal.sub(owed, part))
 
-      assert {:error, %Ash.Error.Invalid{} = error} = Orders.mark_paid(paid, actor: employee)
-      assert Exception.message(error) =~ "já está pago"
+      order = pay(order)
+      assert order.paid_at
+      assert Decimal.equal?(Orders.balance_due(order), 0)
+
+      # Quitada, comprovante é só prova: entra sem valor, e com valor não.
+      manager = user_fixture(can_manage_orders: true)
+      assert {:error, %Ash.Error.Invalid{} = error} = attach(order, manager, "1")
+      assert Exception.message(error) =~ "não tem o que receber"
+      assert {:ok, _} = attach(order, manager, nil)
+    end
+
+    test "o valor é obrigatório, maior que zero e no máximo o que falta", %{
+      employee: employee,
+      product: product
+    } do
+      {:ok, order} = a_prazo(employee, product)
+      manager = user_fixture(can_manage_orders: true)
+      owed = Orders.balance_due(order)
+
+      assert {:error, error} = attach(order, manager, nil)
+      assert Exception.message(error) =~ "informe o valor pago"
+
+      assert {:error, error} = attach(order, manager, "0")
+      assert Exception.message(error) =~ "maior que zero"
+
+      assert {:error, error} = attach(order, manager, Decimal.add(owed, "0.01"))
+      assert Exception.message(error) =~ "passa do que falta"
+
+      # Nada disso anexou nem abateu.
+      order = Ash.get!(Orders.Order, order.id, authorize?: false, load: [:receipts])
+      assert order.receipts == []
+      assert Decimal.equal?(order.amount_received, 0)
     end
 
     test "venda à vista e venda cancelada não têm o que receber", %{
       employee: employee,
       product: product
     } do
+      manager = user_fixture(can_manage_orders: true)
       {:ok, cash} = Orders.register_order(%{items: [sale_item(product, 100)]}, actor: employee)
-      assert {:error, %Ash.Error.Invalid{}} = Orders.mark_paid(cash, actor: employee)
+      assert {:error, %Ash.Error.Invalid{}} = attach(cash, manager, "10")
 
       {:ok, order} = a_prazo(employee, product)
       {:ok, cancelled} = Orders.cancel_order(order, %{}, actor: employee)
-      assert {:error, %Ash.Error.Invalid{}} = Orders.mark_paid(cancelled, actor: employee)
+      assert {:error, %Ash.Error.Invalid{}} = attach(cancelled, manager, "10")
     end
 
-    test "quem dá baixa é o balcão que alcança o pedido", %{employee: employee, product: product} do
+    test "quem lança o pagamento é o gestor de pedidos", %{employee: employee, product: product} do
       driver = driver_fixture()
       {:ok, order} = a_prazo(employee, product)
       {:ok, order} = Orders.assign_driver(order, driver.id, actor: employee)
 
-      assert {:error, %Ash.Error.Forbidden{}} = Orders.mark_paid(order, actor: user_fixture())
-      assert {:error, %Ash.Error.Forbidden{}} = Orders.mark_paid(order, actor: driver)
+      # Nem quem vendeu: receber é conferir, e conferir é do gestor.
+      assert {:error, %Ash.Error.Forbidden{}} = attach(order, employee, "1")
+      assert {:error, %Ash.Error.Forbidden{}} = attach(order, driver, "1")
 
-      gerente = user_fixture(can_manage_orders: true)
-      assert {:ok, _paid} = Orders.mark_paid(order, actor: gerente)
+      assert {:ok, _} = attach(order, user_fixture(can_manage_orders: true), "1")
+    end
+
+    test "remover o comprovante devolve o valor ao restante e tira a baixa", %{
+      employee: employee,
+      product: product
+    } do
+      {:ok, order} = a_prazo(employee, product)
+      manager = user_fixture(can_manage_orders: true)
+      owed = Orders.balance_due(order)
+
+      paid = pay(order, actor: manager)
+      assert paid.paid_at
+
+      [receipt] = Ash.read!(Orders.PaymentReceipt, actor: manager)
+      :ok = Orders.remove_receipt(receipt, actor: manager)
+
+      reopened = Ash.get!(Orders.Order, order.id, authorize?: false)
+      assert reopened.paid_at == nil
+      assert Decimal.equal?(Orders.balance_due(reopened), owed)
     end
 
     test "vencido é passar do dia sem pagar, no dia da loja", %{
@@ -470,8 +541,7 @@ defmodule Core.OrdersTest do
       refute Orders.overdue?(order, due)
       assert Orders.overdue?(order, Date.add(due, 1))
 
-      {:ok, paid} = Orders.mark_paid(order, actor: employee)
-      refute Orders.overdue?(paid, Date.add(due, 1))
+      refute Orders.overdue?(pay(order), Date.add(due, 1))
     end
   end
 
@@ -531,7 +601,7 @@ defmodule Core.OrdersTest do
       assert {:error, %Ash.Error.Invalid{} = error} =
                Orders.edit_order(order, %{payment_due_on: due}, actor: employee)
 
-      assert Exception.message(error) =~ "nome do cliente"
+      assert Exception.message(error) =~ "precisa do cliente"
 
       assert {:error, %Ash.Error.Invalid{}} =
                Orders.edit_order(
@@ -570,12 +640,43 @@ defmodule Core.OrdersTest do
 
     test "conta paga não troca a forma de pagamento", %{employee: employee, product: product} do
       {:ok, order} = a_prazo(employee, product)
-      {:ok, paid} = Orders.mark_paid(order, actor: employee)
+      paid = pay(order)
 
       assert {:error, %Ash.Error.Invalid{} = error} =
                Orders.edit_order(paid, %{payment_due_on: nil}, actor: employee)
 
       assert Exception.message(error) =~ "não muda mais"
+    end
+
+    test "com parte recebida, não vira à vista e o total não fica abaixo do pago", %{
+      employee: employee,
+      product: product
+    } do
+      {:ok, order} = a_prazo(employee, product)
+      order = Ash.load!(order, :items, authorize?: false)
+      [item] = order.items
+      # Recebido = metade do total: os itens podem cair até a metade, não abaixo.
+      half = order.total |> Decimal.div(2) |> Decimal.round(2)
+      order = order |> pay(amount: half) |> Ash.load!(:items, authorize?: false)
+
+      assert {:error, error} = Orders.edit_order(order, %{payment_due_on: nil}, actor: employee)
+      assert Exception.message(error) =~ "não vira venda à vista"
+
+      less = Decimal.div(item.grams, 4)
+
+      assert {:error, error} =
+               Orders.edit_order(order, %{items: [%{id: item.id, grams: less}]}, actor: employee)
+
+      assert Exception.message(error) =~ "passariam do total"
+
+      # Exatamente o que já entrou: a conta fecha na própria edição.
+      exact = Decimal.div(item.grams, 2)
+
+      assert {:ok, edited} =
+               Orders.edit_order(order, %{items: [%{id: item.id, grams: exact}]}, actor: employee)
+
+      assert edited.paid_at
+      assert Decimal.equal?(Orders.balance_due(edited), 0)
     end
 
     test "retirada não ganha endereço; cancelado não se edita", %{
@@ -754,7 +855,7 @@ defmodule Core.OrdersTest do
       assert {:error, %Ash.Error.Invalid{}} =
                Orders.edit_order(order, %{items: []}, actor: employee)
 
-      {:ok, paid} = Orders.mark_paid(order, actor: employee)
+      paid = pay(order) |> Ash.load!(:items, authorize?: false)
 
       assert {:error, %Ash.Error.Invalid{} = error} =
                Orders.edit_order(paid, %{items: [%{id: hd(order.items).id, grams: 200}]},
@@ -799,6 +900,282 @@ defmodule Core.OrdersTest do
       antes = entry.details["antes"] || entry.details[:antes]
       itens = antes["items"] || antes[:items]
       assert length(itens) == 2
+    end
+  end
+
+  describe "preço na faixa do produto" do
+    setup do
+      # Valor de custo (mínimo) R$ 60/kg, preço de venda (máximo) R$ 100/kg,
+      # e o lote custou R$ 40/kg — o lucro continua saindo do lote.
+      cafe =
+        product_fixture(
+          name: "Café",
+          price_per_gram: "0.10",
+          min_price_per_gram: "0.06",
+          stock_grams: 1_000,
+          cost_per_gram: "0.04"
+        )
+
+      %{
+        cafe: cafe,
+        estoquista: user_fixture(can_manage_stock: true, can_manage_orders: true),
+        balconista: user_fixture()
+      }
+    end
+
+    defp pelo_custo(product, grams), do: Map.put(sale_item(product, grams), :at_cost, true)
+
+    defp a_preco(product, grams, price),
+      do: Map.put(sale_item(product, grams), :price_per_gram, Decimal.new(price))
+
+    test "sem preço pedido sai pelo máximo; pedido na faixa vale", %{
+      cafe: cafe,
+      estoquista: estoquista
+    } do
+      {:ok, order} =
+        Orders.register_order(
+          %{items: [sale_item(cafe, 100), a_preco(cafe, 100, "0.08")]},
+          actor: estoquista
+        )
+
+      order = Ash.load!(order, :items, authorize?: false)
+
+      # Mesmo lote, preços diferentes: duas linhas.
+      assert order.items |> Enum.map(&Decimal.to_float(&1.total)) |> Enum.sort() == [8.0, 10.0]
+
+      # Lucro: (10 + 8) - 2 × 4.
+      assert Decimal.equal?(Decimal.sub(order.total, order.cost_total), "10.00")
+    end
+
+    test "fora da faixa recusa o pedido inteiro", %{cafe: cafe, estoquista: estoquista} do
+      for price <- ["0.05", "0.11"] do
+        assert {:error, %Ash.Error.Invalid{} = error} =
+                 Orders.register_order(%{items: [a_preco(cafe, 100, price)]}, actor: estoquista)
+
+        assert Exception.message(error) =~ "entre R$ 60,00/kg e R$ 100,00/kg"
+      end
+
+      assert Decimal.equal?(stock_of(cafe), 1_000)
+    end
+
+    test "pelo custo é o atalho para o valor de custo", %{cafe: cafe, estoquista: estoquista} do
+      {:ok, order} = Orders.register_order(%{items: [pelo_custo(cafe, 200)]}, actor: estoquista)
+      [line] = Ash.load!(order, :items, authorize?: false).items
+
+      assert line.at_cost
+      assert Decimal.equal?(line.price_per_gram, "0.06")
+      assert Decimal.equal?(line.total, "12.00")
+      # O lote custou 0,04: ainda há lucro.
+      assert Decimal.equal?(line.total_cost, "8.00")
+    end
+
+    test "o saldo é do lote, somando as linhas de preços diferentes", %{
+      cafe: cafe,
+      estoquista: estoquista
+    } do
+      assert {:error, %Ash.Error.Invalid{} = error} =
+               Orders.register_order(
+                 %{items: [pelo_custo(cafe, 600), sale_item(cafe, 600)]},
+                 actor: estoquista
+               )
+
+      assert Exception.message(error) =~ "estoque insuficiente"
+      assert Decimal.equal?(stock_of(cafe), 1_000)
+    end
+
+    test "o balconista vende pelo custo, mas não escolhe preço", %{
+      cafe: cafe,
+      balconista: balconista
+    } do
+      assert {:ok, order} =
+               Orders.register_order(%{items: [pelo_custo(cafe, 100)]}, actor: balconista)
+
+      assert Decimal.equal?(order.total, "6.00")
+
+      assert {:error, %Ash.Error.Forbidden{}} =
+               Orders.register_order(%{items: [a_preco(cafe, 100, "0.08")]}, actor: balconista)
+
+      assert Decimal.equal?(stock_of(cafe), 900)
+    end
+
+    test "o desconto não leva o total abaixo do valor de custo", %{
+      cafe: cafe,
+      balconista: balconista
+    } do
+      # 100g a R$ 0,10 = R$ 10,00; o mínimo é 100g × 0,06 = R$ 6,00.
+      desconto = fn type, value ->
+        Orders.register_order(
+          %{
+            items: [sale_item(cafe, 100)],
+            discount_type: type,
+            discount_value: Decimal.new(value)
+          },
+          actor: balconista
+        )
+      end
+
+      assert {:error, %Ash.Error.Invalid{} = error} = desconto.(:percent, 50)
+      assert Exception.message(error) =~ "até R$ 4,00"
+      assert {:error, %Ash.Error.Invalid{}} = desconto.(:amount, "4.01")
+      assert {:ok, order} = desconto.(:amount, 4)
+      assert Decimal.equal?(order.total, "6.00")
+
+      # Pelo custo já está no mínimo: não sobra desconto nenhum.
+      assert {:error, %Ash.Error.Invalid{}} =
+               Orders.register_order(
+                 %{items: [pelo_custo(cafe, 100)], discount_type: :amount, discount_value: 1},
+                 actor: balconista
+               )
+    end
+
+    test "na edição, mexer nos itens não deixa o desconto passar do mínimo", %{
+      cafe: cafe,
+      balconista: balconista
+    } do
+      outro =
+        product_fixture(price_per_gram: "0.10", min_price_per_gram: "0.02", stock_grams: 1_000)
+
+      # 100g de cada: subtotal 20, mínimo 6 + 2 = 8; desconto de R$ 10 cabe.
+      {:ok, order} =
+        Orders.register_order(
+          %{
+            items: [sale_item(cafe, 100), sale_item(outro, 100)],
+            discount_type: :amount,
+            discount_value: 10
+          },
+          actor: balconista
+        )
+
+      cafe_line =
+        order
+        |> Ash.load!(:items, authorize?: false)
+        |> Map.fetch!(:items)
+        |> Enum.find(&(&1.product_id == cafe.id))
+
+      # Tirando o outro: subtotal 10, mínimo 6 — os R$ 10 de desconto não cabem.
+      assert {:error, %Ash.Error.Invalid{} = error} =
+               Orders.edit_order(order, %{items: [%{id: cafe_line.id, grams: 100}]},
+                 actor: balconista
+               )
+
+      assert Exception.message(error) =~ "até R$ 4,00"
+    end
+
+    test "produto sem valor de custo não tem faixa: só o preço de venda", %{
+      estoquista: estoquista
+    } do
+      antigo = product_fixture(price_per_gram: "0.10", stock_grams: 1_000)
+
+      Core.Repo.query!("update products set min_price_per_gram = null where id = ?", [antigo.id])
+
+      assert {:error, %Ash.Error.Invalid{}} =
+               Orders.register_order(%{items: [a_preco(antigo, 100, "0.08")]}, actor: estoquista)
+
+      assert {:error, %Ash.Error.Invalid{} = error} =
+               Orders.register_order(%{items: [pelo_custo(antigo, 100)]}, actor: estoquista)
+
+      assert Exception.message(error) =~ "não tem valor de custo"
+
+      assert {:ok, _} =
+               Orders.register_order(%{items: [sale_item(antigo, 100)]}, actor: estoquista)
+    end
+
+    test "na edição o preço muda dentro da faixa; o balconista mantém, mas não muda", %{
+      cafe: cafe,
+      estoquista: estoquista,
+      balconista: balconista
+    } do
+      {:ok, order} = Orders.register_order(%{items: [sale_item(cafe, 100)]}, actor: balconista)
+      [item] = Ash.load!(order, :items, authorize?: false).items
+
+      # Pelo custo é desconto: o balconista pode.
+      assert {:ok, _} =
+               Orders.edit_order(order, %{items: [%{id: item.id, grams: 100, at_cost: true}]},
+                 actor: balconista
+               )
+
+      {:ok, order} =
+        Orders.edit_order(order, %{items: [%{id: item.id, grams: 100, at_cost: false}]},
+          actor: balconista
+        )
+
+      assert {:error, %Ash.Error.Forbidden{}} =
+               Orders.edit_order(
+                 order,
+                 %{items: [%{id: item.id, grams: 100, price_per_gram: Decimal.new("0.07")}]},
+                 actor: balconista
+               )
+
+      {:ok, order} =
+        Orders.edit_order(
+          order,
+          %{items: [%{id: item.id, grams: 100, price_per_gram: Decimal.new("0.07")}]},
+          actor: estoquista
+        )
+
+      assert Decimal.equal?(order.total, "7.00")
+
+      # O balconista muda o peso sem mexer no preço que o estoque escolheu.
+      {:ok, order} =
+        Orders.edit_order(order, %{note: "retirar às 15h", items: [%{id: item.id, grams: 150}]},
+          actor: balconista
+        )
+
+      assert Decimal.equal?(order.total, "10.50")
+
+      {:ok, order} =
+        Orders.edit_order(order, %{items: [%{id: item.id, grams: 150, at_cost: true}]},
+          actor: estoquista
+        )
+
+      assert Decimal.equal?(order.total, "9.00")
+
+      # Sair do custo, sem preço pedido, volta ao preço de venda de agora.
+      {:ok, _} =
+        Core.Inventory.update_product(cafe, %{price_per_gram: Decimal.new("0.20")},
+          authorize?: false
+        )
+
+      {:ok, order} =
+        Orders.edit_order(order, %{items: [%{id: item.id, grams: 150, at_cost: false}]},
+          actor: balconista
+        )
+
+      assert Decimal.equal?(order.total, "30.00")
+      assert Decimal.equal?(stock_of(cafe), 850)
+    end
+
+    test "linha reprecificada na edição passa a ser medida pelo preço de venda de agora", %{
+      cafe: cafe,
+      estoquista: estoquista
+    } do
+      {:ok, order} = Orders.register_order(%{items: [sale_item(cafe, 100)]}, actor: estoquista)
+      [item] = Ash.load!(order, :items, authorize?: false).items
+      assert Decimal.equal?(item.list_price_per_gram, "0.10")
+
+      {:ok, _} =
+        Core.Inventory.update_product(cafe, %{price_per_gram: Decimal.new("0.12")},
+          authorize?: false
+        )
+
+      # Só o peso mudou: o preço é o da venda, e a régua continua a daquele dia.
+      {:ok, order} =
+        Orders.edit_order(order, %{items: [%{id: item.id, grams: 150}]}, actor: estoquista)
+
+      [item] = Ash.load!(order, :items, authorize?: false).items
+      assert Decimal.equal?(item.list_price_per_gram, "0.10")
+
+      # Preço novo, conferido contra a faixa de agora: a régua passa a ser a de agora.
+      {:ok, order} =
+        Orders.edit_order(
+          order,
+          %{items: [%{id: item.id, grams: 150, price_per_gram: Decimal.new("0.11")}]},
+          actor: estoquista
+        )
+
+      [item] = Ash.load!(order, :items, authorize?: false).items
+      assert Decimal.equal?(item.price_per_gram, "0.11")
+      assert Decimal.equal?(item.list_price_per_gram, "0.12")
     end
   end
 

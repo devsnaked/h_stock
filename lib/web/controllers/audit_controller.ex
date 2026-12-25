@@ -26,7 +26,7 @@ defmodule Web.AuditController do
   # de evento.
   @groups %{
     "estoque" => [:stock_in, :stock_out, :stock_return, :stock_adjusted, :stock_cost_corrected],
-    "produtos" => [:product_created, :product_updated],
+    "produtos" => [:product_created, :product_updated, :product_payment_registered],
     "pedidos" => [
       :order_registered,
       :order_cancelled,
@@ -35,7 +35,10 @@ defmodule Web.AuditController do
       :order_delivered,
       :order_reopened,
       :order_paid,
-      :order_updated
+      :order_updated,
+      :order_receipt_attached,
+      :order_receipt_removed,
+      :order_finalized
     ]
   }
 

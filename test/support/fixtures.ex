@@ -94,20 +94,26 @@ defmodule Core.Fixtures do
 
   @doc """
   Produto já com o primeiro lote. `cost_per_gram` tem custo de verdade (não
-  zero) para que qualquer venda no teste renda um lucro conferível.
+  zero) para que qualquer venda no teste renda um lucro conferível. O valor
+  de custo do produto (mínimo de venda) é, sem dizer nada, o custo do lote —
+  nunca acima do preço.
   """
   def product_fixture(attrs \\ %{}) do
     attrs = Map.new(attrs)
     suffix = System.unique_integer([:positive])
+    price = decimal(Map.get(attrs, :price_per_gram, "0.05"))
+    cost = decimal(Map.get(attrs, :cost_per_gram, "0.02"))
+    minimum = attrs |> Map.get(:min_price_per_gram, Decimal.min(cost, price)) |> decimal()
 
     Inventory.create_product!(
       %{
         name: Map.get(attrs, :name, "Produto #{suffix}"),
         unit: Map.get(attrs, :unit, :kg),
-        price_per_gram: decimal(Map.get(attrs, :price_per_gram, "0.05")),
+        price_per_gram: price,
+        min_price_per_gram: minimum,
         min_stock_grams: decimal(Map.get(attrs, :min_stock_grams, 0)),
         initial_stock_grams: decimal(Map.get(attrs, :stock_grams, 1_000)),
-        initial_cost_per_gram: decimal(Map.get(attrs, :cost_per_gram, "0.02")),
+        initial_cost_per_gram: cost,
         initial_batch_label: Map.get(attrs, :batch_label, "Lote inicial")
       },
       authorize?: false
@@ -146,6 +152,32 @@ defmodule Core.Fixtures do
     batch = batch || batch_of(product)
 
     %{product_id: product.id, batch_id: batch.id, grams: decimal(grams)}
+  end
+
+  @receipt_pdf "%PDF-1.4\n1 0 obj << >> endobj\n%%EOF"
+
+  @doc """
+  Recebe a venda a prazo do jeito que a loja recebe: um comprovante com o
+  valor. Sem valor informado, paga tudo o que falta (quita). Quem anexa
+  precisa gerenciar pedidos; sem `actor`, um gestor novo. Devolve o pedido
+  relido.
+  """
+  def pay(order, opts \\ []) do
+    actor = Keyword.get_lazy(opts, :actor, fn -> user_fixture(can_manage_orders: true) end)
+    amount = Keyword.get_lazy(opts, :amount, fn -> Core.Orders.balance_due(order) end)
+
+    {:ok, _receipt} =
+      Core.Orders.attach_receipt(
+        %{
+          order_id: order.id,
+          filename: "pix.pdf",
+          content: @receipt_pdf,
+          amount: decimal(amount)
+        },
+        actor: actor
+      )
+
+    Ash.get!(Core.Orders.Order, order.id, authorize?: false)
   end
 
   defp decimal(%Decimal{} = value), do: value

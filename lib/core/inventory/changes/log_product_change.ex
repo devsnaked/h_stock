@@ -18,6 +18,7 @@ defmodule Core.Inventory.Changes.LogProductChange do
   @tracked [
     {:name, "Nome"},
     {:price_per_gram, "Preço"},
+    {:min_price_per_gram, "Valor de custo"},
     {:min_stock_grams, "Estoque mínimo"},
     {:unit, "Unidade"},
     {:active, "Situação"}
@@ -34,9 +35,11 @@ defmodule Core.Inventory.Changes.LogProductChange do
   defp log_creation(changeset, context) do
     Ash.Changeset.after_action(changeset, fn _changeset, product ->
       Core.Audit.record(:product_created, product, context.actor,
-        summary: "Produto cadastrado a #{per_kg(product.price_per_gram)}",
+        summary:
+          "Produto cadastrado a #{per_kg(product.price_per_gram)} (valor de custo #{per_kg(product.min_price_per_gram)})",
         details: %{
           price_per_gram: to_string(product.price_per_gram),
+          min_price_per_gram: to_string(product.min_price_per_gram),
           min_stock_grams: to_string(product.min_stock_grams),
           unit: to_string(product.unit)
         }
@@ -91,7 +94,7 @@ defmodule Core.Inventory.Changes.LogProductChange do
   defp sentence(:active, _label, _old, true), do: "Produto reativado"
   defp sentence(:active, _label, _old, false), do: "Produto desativado"
 
-  defp sentence(:price_per_gram, label, old, new),
+  defp sentence(field, label, old, new) when field in [:price_per_gram, :min_price_per_gram],
     do: "#{label} alterado de #{per_kg(old)} para #{per_kg(new)}"
 
   defp sentence(:min_stock_grams, label, old, new),
@@ -99,6 +102,8 @@ defmodule Core.Inventory.Changes.LogProductChange do
 
   defp sentence(_field, label, old, new),
     do: "#{label} alterado de #{old} para #{new}"
+
+  defp per_kg(nil), do: "(vazio)"
 
   defp per_kg(price_per_gram),
     do: "#{Core.Audit.money(Decimal.mult(price_per_gram, 1000))}/kg"

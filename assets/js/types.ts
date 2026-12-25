@@ -4,8 +4,9 @@ export type Unit = "g" | "kg";
 /**
  * `driver` é o entregador: recebe pedidos prontos e marca a entrega. Não
  * vende, não vê estoque e não abre as telas de balcão.
+ * `viewer` é o visualizador: vê tudo o que o admin vê, mas não altera nada.
  */
-export type Role = "admin" | "employee" | "driver";
+export type Role = "admin" | "employee" | "driver" | "viewer";
 
 /**
  * Uma seção de dados do painel. Cada uma é uma permissão à parte
@@ -36,6 +37,16 @@ export type User = {
   /** Alcança os pedidos da equipe inteira, não só os que registrou. */
   canManageOrders: boolean;
   managesOrders: boolean;
+  /** Visualizador: vê tudo, não age. Toda ação some da tela quando `true`. */
+  readOnly: boolean;
+  /** Flag crua do visualizador que vende — é dela que o formulário parte. */
+  canRegisterOrders: boolean;
+  /** Quem registra venda: admin, funcionário e o visualizador liberado. */
+  registersOrders: boolean;
+  /** admin, visualizador ou quem mexe no estoque — pode VER custo e histórico. */
+  seesStock: boolean;
+  /** admin, visualizador ou quem cuida dos pedidos — vê os pedidos da equipe toda. */
+  seesOrders: boolean;
   /** Chave do painel, como está guardada — é dela que o formulário parte. */
   canViewDashboard: boolean;
   /** admin OU quem foi liberado — é o que a navegação deve checar. */
@@ -58,12 +69,21 @@ export type Product = {
   unit: Unit;
   pricePerGram: number;
   pricePerKg: number;
+  /**
+   * Valor de custo: o mínimo de venda (o `pricePerGram` é o máximo). Só chega
+   * para quem gerencia o estoque; `null` em produto cadastrado antes da faixa.
+   */
+  minPricePerGram?: number | null;
   stockGrams: number;
   minStockGrams: number;
   lowStock: boolean;
   active: boolean;
   /** Dinheiro parado no estoque. Só vem para quem gerencia estoque. */
   stockCostValue?: number;
+  /** Quanto custou tudo o que entrou (a compra de cada lote). Só a listagem, só o admin. */
+  purchasedCost?: number;
+  /** Soma dos pagamentos lançados para o produto. Chega junto do `purchasedCost`. */
+  paidTotal?: number;
   /** Lotes com saldo. Só a tela de novo pedido recebe. */
   batches?: Batch[];
 };
@@ -115,6 +135,20 @@ export type StockMovement = {
 };
 
 /**
+ * Pagamento feito por um produto (ao fornecedor). Só chega para o admin, e é
+ * abatido do faturamento do painel pelo dia em que foi pago.
+ */
+export type ProductPayment = {
+  id: string;
+  amount: number;
+  /** Dia do pagamento (ISO, dia da loja). */
+  paidOn: string;
+  note: string | null;
+  insertedAt: string;
+  userName: string | null;
+};
+
+/**
  * O que aconteceu, no log de auditoria. A lista é fechada e espelha as
  * constraints de `Core.Audit.Entry` — ação nova entra nos dois lugares.
  */
@@ -126,6 +160,7 @@ export type AuditAction =
   | "stock_return"
   | "stock_adjusted"
   | "stock_cost_corrected"
+  | "product_payment_registered"
   | "order_registered"
   | "order_cancelled"
   | "order_driver_assigned"
@@ -133,7 +168,10 @@ export type AuditAction =
   | "order_delivered"
   | "order_reopened"
   | "order_paid"
-  | "order_updated";
+  | "order_updated"
+  | "order_receipt_attached"
+  | "order_receipt_removed"
+  | "order_finalized";
 
 export type AuditEntry = {
   id: string;
@@ -171,6 +209,8 @@ export type OrderItem = {
   grams: number;
   pricePerGram: number;
   total: number;
+  /** Cobrada pelo custo do lote: o preço da linha é o custo, sem lucro. */
+  atCost: boolean;
   batchId: string | null;
   /** Nome do lote no dia da venda. */
   batchLabel: string | null;
@@ -179,9 +219,31 @@ export type OrderItem = {
   profit?: number;
 };
 
+/**
+ * Cliente do cadastro, como aparece em toda escolha (venda, filtro, lista).
+ * `owed`/`overdue` são o que falta receber das vendas a prazo em aberto que
+ * quem olha pode ver.
+ */
+export type CustomerOption = {
+  id: string;
+  name: string;
+  phone: string | null;
+  note: string | null;
+  openOrders: number;
+  owed: number;
+  overdueOrders: number;
+  overdue: number;
+  nextDueOn: string | null;
+};
+
+export type Customer = CustomerOption;
+
 export type Order = {
   id: string;
   code: string;
+  /** Nulo em pedido antigo, de antes do cadastro. */
+  customerId: string | null;
+  /** O nome como estava no dia da venda. */
   customerName: string | null;
   status: "completed" | "cancelled";
   subtotal: number;
@@ -209,10 +271,19 @@ export type Order = {
    * vista — paga no balcão, nada a receber.
    */
   paymentDueOn: string | null;
-  /** Quando a venda a prazo foi paga. `null` com vencimento: em aberto. */
+  /**
+   * Quando a venda a prazo ficou quitada — o servidor marca sozinho quando os
+   * comprovantes cobrem o restante. `null` com vencimento: em aberto.
+   */
   paidAt: string | null;
   /** A prazo, em aberto e com o dia combinado já passado (calculado no servidor). */
   paymentOverdue: boolean;
+  /** Entrada da venda a prazo, paga no balcão na hora. Zero sem entrada (e à vista). */
+  downPayment: number;
+  /** A prazo: soma dos valores dos comprovantes anexados. Zero à vista. */
+  amountReceived: number;
+  /** O que ainda falta receber: total − entrada − recebido (calculado no servidor). */
+  balanceDue: number;
   /**
    * Última edição e quem fez. Só chegam para o admin — para os outros o
    * servidor nem manda os campos.
@@ -222,9 +293,37 @@ export type Order = {
   itemsCount?: number;
   note?: string | null;
   items?: OrderItem[];
+  /** Comprovantes de pagamento. Só chegam para quem gerencia pedidos. */
+  receipts?: PaymentReceipt[];
+  /**
+   * Link de acompanhamento do cliente, criado quando o pedido sai. Só chega
+   * para o balcão — o entregador não manda link a ninguém.
+   */
+  trackingPath?: string | null;
+  /** Como o cliente paga. Vazio só em pedido de antes do campo existir. */
+  paymentMethod: PaymentMethod | null;
+  /** Fechado pelo gestor (sempre com comprovante). Vazio: a finalizar. */
+  finalizedAt: string | null;
+  finalizedByName: string | null;
   /** Custo e lucro só chegam para quem gerencia estoque. */
   costTotal?: number;
   profit?: number;
+};
+
+/** Foto ou PDF do pagamento, anexado ao pedido. O tipo é o que o servidor detectou. */
+export type PaymentReceipt = {
+  id: string;
+  filename: string;
+  contentType: "image/jpeg" | "image/png" | "image/webp" | "application/pdf";
+  size: number;
+  /**
+   * Quanto este comprovante abateu do restante (a prazo). `null` à vista e
+   * nos anexados depois de o pedido já estar quitado.
+   */
+  amount: number | null;
+  /** Quem anexou. */
+  userName: string | null;
+  insertedAt: string;
 };
 
 /** Entregador na lista de para quem mandar o pedido. */
@@ -263,8 +362,26 @@ export type SalesAnalytics = {
     discount: number;
     /** Faturamento dividido pelos pedidos do período. */
     ticket: number;
+    /**
+     * Faturamento à vista e a prazo (o a prazo ainda não é dinheiro no
+     * caixa). A entrada de uma venda a prazo conta como à vista.
+     */
+    cash: number;
+    credit: number;
+    /**
+     * Pago pelos produtos no período e o faturamento com isso abatido. Só
+     * para o admin — o servidor nem manda para os outros.
+     */
+    payments?: number;
+    netRevenue?: number;
     cost?: number;
     profit?: number;
+    /** O que a faixa de preço custou. Só para quem vê o custo. */
+    pricing?: {
+      /** Diferença para o preço de venda do dia, nas linhas vendidas abaixo dele. */
+      belowList: { items: number; amount: number };
+      atCost: { items: number; total: number };
+    };
   };
   cancellations: { count: number; total: number };
 };
@@ -284,9 +401,12 @@ export type ReceivablesAnalytics = {
   period: Tally & {
     /** Fração (0–1) do faturamento do período vendida a prazo. */
     share: number;
-    /** Pagamentos que entraram no período, pela data em que entraram. */
+    /**
+     * Pedidos que receberam pagamento no período e a soma do que entrou,
+     * pela data de cada comprovante.
+     */
     received: Tally;
-    /** Quantos desses foram pagos depois do dia combinado. */
+    /** Quantos pagamentos (comprovantes) entraram depois do dia combinado. */
     receivedLate: number;
   };
   /** Em aberto, pelo mês do vencimento (`2026-10`). */
@@ -315,7 +435,7 @@ export type TeamAnalytics = { name: string; orders: number; revenue: number };
 
 export type DeliveryAnalytics = {
   /** A rua agora — independe do período escolhido. */
-  now: { toDeliver: number; deliveredToday: number };
+  now: { pending: number; outForDelivery: number; deliveredToday: number };
   summary: {
     pending: number;
     outForDelivery: number;
@@ -349,4 +469,32 @@ export type SharedProps = {
   csrfToken: string;
   flash?: Record<string, string>;
   errors?: Record<string, string>;
+  /** Abre o socket como a pessoa logada (`Web.UserSocket`). Só com login. */
+  socketToken?: string;
+  /** Entregador com pedido a caminho: liga o GPS do celular. */
+  delivering?: boolean;
+};
+
+/** O acompanhamento público de uma entrega (`Web.Serializers.tracking/1`). */
+export type Tracking = {
+  code: string;
+  stage: "preparing" | "on_the_way" | "delivered" | "cancelled";
+  /** Primeiro nome do entregador. */
+  driverName: string | null;
+  /** O ponto de entrega escolhido no pedido, se houver. */
+  destination: { lat: number; lon: number } | null;
+  outForDeliveryAt: string | null;
+  deliveredAt: string | null;
+  /** Última posição do entregador — só enquanto o pedido está a caminho. */
+  position: TrackingPosition | null;
+};
+
+export type PaymentMethod = "cash" | "pix" | "card" | "transfer";
+
+export type TrackingPosition = {
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  heading: number | null;
+  at: string;
 };

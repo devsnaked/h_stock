@@ -83,6 +83,7 @@ defmodule Web.UserController do
       role: params["role"] || default_role,
       can_manage_stock: params["can_manage_stock"] == true,
       can_manage_orders: params["can_manage_orders"] == true,
+      can_register_orders: params["can_register_orders"] == true,
       can_view_dashboard: params["can_view_dashboard"] == true,
       dashboard_sections: sections(params["dashboard_sections"])
     }

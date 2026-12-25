@@ -1,7 +1,9 @@
 import * as React from "react";
-import { Link, router, useForm } from "@inertiajs/react";
+import { Link, router, useForm, usePage } from "@inertiajs/react";
 import {
   ArrowDownRight,
+  CalendarDays,
+  HandCoins,
   ArrowUpRight,
   Coins,
   Layers,
@@ -27,11 +29,14 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Calendar } from "@/components/ui/calendar";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { UnitToggle } from "@/components/UnitToggle";
 import { Collapsible } from "@/components/ui/collapsible";
 import { Pagination, type Page } from "@/components/Pagination";
 import { useAuth } from "@/hooks/useAuth";
 import {
+  dateLabel,
   dateTimeLabel,
   money,
   moneyInput,
@@ -43,7 +48,7 @@ import {
   weight,
 } from "@/lib/format";
 import { fieldErrors } from "@/lib/errors";
-import type { Batch, MovementKind, Product, StockMovement, Unit } from "@/types";
+import type { Batch, MovementKind, Product, ProductPayment, StockMovement, Unit } from "@/types";
 
 type Props = {
   product: Product;
@@ -53,7 +58,16 @@ type Props = {
   movementsPage: Page;
   /** Quem alcança pedido de outra pessoa vê o histórico com link. */
   canOpenOrders: boolean;
+  /**
+   * O que se pagou pelo produto. Só existe para o admin — para os outros o
+   * servidor nem manda, e a aba não aparece.
+   */
+  payments?: ProductPayment[];
+  /** Hoje no fuso da loja, para o dia do pagamento. Vem junto dos pagamentos. */
+  today?: string;
 };
+
+type Tab = "lotes" | "historico" | "pagamentos";
 
 const KIND_LABEL: Record<MovementKind, string> = {
   in: "Entrada",
@@ -67,10 +81,25 @@ export default function ProductShow({
   movements,
   movementsPage,
   canOpenOrders,
+  payments,
+  today,
 }: Props) {
-  const { managesStock } = useAuth();
+  // Ver custo e histórico (`seesStock`) é mais largo que mexer no estoque
+  // (`managesStock`): o visualizador lê tudo e não age.
+  const { managesStock, seesStock } = useAuth();
+  const { url } = usePage();
   const open = batches.filter((batch) => !batch.depleted);
   const depleted = batches.filter((batch) => batch.depleted);
+
+  // A aba aberta pode vir na URL (`?aba=pagamentos`): é para onde o servidor
+  // devolve depois de lançar um pagamento, em vez de cair de volta nos lotes.
+  const requested = new URLSearchParams(url.split("?")[1] ?? "").get("aba");
+  const initialTab: Tab =
+    requested === "pagamentos" && payments
+      ? "pagamentos"
+      : requested === "historico" && seesStock
+        ? "historico"
+        : "lotes";
 
   return (
     <AppLayout
@@ -121,150 +150,174 @@ export default function ProductShow({
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <Layers className="size-4 text-muted-foreground" />
-              Lotes {open.length > 0 && `(${open.length})`}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {open.length === 0 ? (
-              <p className="py-6 text-center text-sm text-muted-foreground">
-                Nenhum lote com saldo. Dê entrada de mercadoria para começar.
-              </p>
-            ) : (
-              open.map((batch) => (
-                <BatchRow
-                  key={batch.id}
-                  product={product}
-                  batch={batch}
-                  managesStock={managesStock}
-                />
-              ))
-            )}
+        <Tabs defaultValue={initialTab}>
+          {/* Quem não vê o estoque por dentro só tem os lotes: uma aba sozinha
+              seria um botão que não faz nada. */}
+          {seesStock && (
+            <TabsList label="Seções do produto">
+              <TabsTrigger value="lotes">Lotes</TabsTrigger>
+              <TabsTrigger value="historico">Histórico</TabsTrigger>
+              {payments && <TabsTrigger value="pagamentos">Pagamentos</TabsTrigger>}
+            </TabsList>
+          )}
 
-            {depleted.length > 0 && (
-              <Collapsible
-                className="pt-1"
-                label={`${depleted.length} ${depleted.length === 1 ? "lote acabado" : "lotes acabados"}`}
-              >
-                <div className="space-y-2">
-                  {depleted.map((batch) => (
+          <TabsContent value="lotes">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-sm">
+                  <Layers className="size-4 text-muted-foreground" />
+                  Lotes {open.length > 0 && `(${open.length})`}
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                {open.length === 0 ? (
+                  <p className="py-6 text-center text-sm text-muted-foreground">
+                    {managesStock
+                      ? "Nenhum lote com saldo. Dê entrada de mercadoria para começar."
+                      : "Nenhum lote com saldo."}
+                  </p>
+                ) : (
+                  open.map((batch) => (
                     <BatchRow
                       key={batch.id}
                       product={product}
                       batch={batch}
                       managesStock={managesStock}
                     />
-                  ))}
-                </div>
-              </Collapsible>
-            )}
-          </CardContent>
-        </Card>
+                  ))
+                )}
 
-        {managesStock && (
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-sm">Histórico</CardTitle>
-            </CardHeader>
-            <CardContent>
-              {movements.length === 0 ? (
-                <p className="py-6 text-center text-sm text-muted-foreground">
-                  Nenhuma movimentação registrada.
-                </p>
-              ) : (
-                <ul className="divide-y divide-border">
-                  {movements.map((movement) => {
-                    const entrada = movement.grams >= 0;
+                {depleted.length > 0 && (
+                  <Collapsible
+                    className="pt-1"
+                    label={`${depleted.length} ${depleted.length === 1 ? "lote acabado" : "lotes acabados"}`}
+                  >
+                    <div className="space-y-2">
+                      {depleted.map((batch) => (
+                        <BatchRow
+                          key={batch.id}
+                          product={product}
+                          batch={batch}
+                          managesStock={managesStock}
+                        />
+                      ))}
+                    </div>
+                  </Collapsible>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
 
-                    return (
-                      <li key={movement.id} className="flex items-start gap-3 py-3">
-                        <span
-                          className={
-                            entrada
-                              ? "mt-0.5 rounded-full bg-success/10 p-1.5 text-success"
-                              : "mt-0.5 rounded-full bg-destructive/10 p-1.5 text-destructive"
-                          }
-                        >
-                          {entrada ? (
-                            <ArrowUpRight className="size-4" />
-                          ) : (
-                            <ArrowDownRight className="size-4" />
-                          )}
-                        </span>
+          {seesStock && (
+            <TabsContent value="historico">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-sm">Histórico</CardTitle>
+                </CardHeader>
+                <CardContent>
+                  {movements.length === 0 ? (
+                    <p className="py-6 text-center text-sm text-muted-foreground">
+                      Nenhuma movimentação registrada.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-border">
+                      {movements.map((movement) => {
+                        const entrada = movement.grams >= 0;
 
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium">
-                            {KIND_LABEL[movement.kind]} de {weight(Math.abs(movement.grams))}
-                          </p>
-                          <p className="truncate text-xs text-muted-foreground">
-                            {movement.batchLabel ?? "sem lote"}
-                            {movement.reason ? ` · ${movement.reason}` : ""}
-                            {movement.userName ? ` · ${movement.userName}` : ""}
-                          </p>
-                          <p className="text-xs text-muted-foreground">
-                            {dateTimeLabel(movement.insertedAt)}
-                          </p>
+                        return (
+                          <li key={movement.id} className="flex items-start gap-3 py-3">
+                            <span
+                              className={
+                                entrada
+                                  ? "mt-0.5 rounded-full bg-success/10 p-1.5 text-success"
+                                  : "mt-0.5 rounded-full bg-destructive/10 p-1.5 text-destructive"
+                              }
+                            >
+                              {entrada ? (
+                                <ArrowUpRight className="size-4" />
+                              ) : (
+                                <ArrowDownRight className="size-4" />
+                              )}
+                            </span>
 
-                          {/* Toda saída de venda (e a devolução do
-                              cancelamento) aponta para o pedido: é a resposta
-                              de "para onde foram esses 500g?". Vira link só
-                              para quem alcança pedido dos outros — do
-                              contrário terminaria em "não encontrado". */}
-                          {movement.orderCode &&
-                            (canOpenOrders ? (
-                              <Link
-                                href={`/pedidos/${movement.orderId}`}
-                                className="text-xs font-medium underline underline-offset-4"
-                              >
-                                Pedido {movement.orderCode}
-                              </Link>
-                            ) : (
-                              <p className="text-xs text-muted-foreground">
-                                Pedido {movement.orderCode}
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-medium">
+                                {KIND_LABEL[movement.kind]} de {weight(Math.abs(movement.grams))}
                               </p>
-                            ))}
-                        </div>
+                              <p className="truncate text-xs text-muted-foreground">
+                                {movement.batchLabel ?? "sem lote"}
+                                {movement.reason ? ` · ${movement.reason}` : ""}
+                                {movement.userName ? ` · ${movement.userName}` : ""}
+                              </p>
+                              <p className="text-xs text-muted-foreground">
+                                {dateTimeLabel(movement.insertedAt)}
+                              </p>
 
-                        <div className="shrink-0 text-right">
-                          <p className="text-xs tabular-nums text-muted-foreground">
-                            {weight(movement.balanceAfter)}
-                          </p>
-                          {movement.totalCost !== null && movement.totalCost !== 0 && (
-                            <p className="text-xs tabular-nums text-muted-foreground">
-                              {money(Math.abs(movement.totalCost))} em custo
-                            </p>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
+                              {/* Toda saída de venda (e a devolução do
+                                  cancelamento) aponta para o pedido: é a resposta
+                                  de "para onde foram esses 500g?". Vira link só
+                                  para quem alcança pedido dos outros — do
+                                  contrário terminaria em "não encontrado". */}
+                              {movement.orderCode &&
+                                (canOpenOrders ? (
+                                  <Link
+                                    href={`/pedidos/${movement.orderId}`}
+                                    className="text-xs font-medium underline underline-offset-4"
+                                  >
+                                    Pedido {movement.orderCode}
+                                  </Link>
+                                ) : (
+                                  <p className="text-xs text-muted-foreground">
+                                    Pedido {movement.orderCode}
+                                  </p>
+                                ))}
+                            </div>
 
-              {/* Só o histórico é recarregado ao trocar de página: `only`
-                  evita rebuscar produto e lotes, que não mudaram. */}
-              <Pagination
-                page={movementsPage}
-                label="movimentação"
-                onPage={(number) =>
-                  router.get(
-                    `/produtos/${product.id}`,
-                    { historico: String(number) },
-                    {
-                      only: ["movements", "movementsPage"],
-                      preserveState: true,
-                      preserveScroll: true,
-                      replace: true,
-                    },
-                  )
-                }
-              />
-            </CardContent>
-          </Card>
-        )}
+                            <div className="shrink-0 text-right">
+                              <p className="text-xs tabular-nums text-muted-foreground">
+                                {weight(movement.balanceAfter)}
+                              </p>
+                              {movement.totalCost !== null && movement.totalCost !== 0 && (
+                                <p className="text-xs tabular-nums text-muted-foreground">
+                                  {money(Math.abs(movement.totalCost))} em custo
+                                </p>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {/* Só o histórico é recarregado ao trocar de página: `only`
+                      evita rebuscar produto e lotes, que não mudaram. */}
+                  <Pagination
+                    page={movementsPage}
+                    label="movimentação"
+                    onPage={(number) =>
+                      router.get(
+                        `/produtos/${product.id}`,
+                        { historico: String(number), aba: "historico" },
+                        {
+                          only: ["movements", "movementsPage"],
+                          preserveState: true,
+                          preserveScroll: true,
+                          replace: true,
+                        },
+                      )
+                    }
+                  />
+                </CardContent>
+              </Card>
+            </TabsContent>
+          )}
+
+          {payments && today && (
+            <TabsContent value="pagamentos">
+              <Payments product={product} payments={payments} today={today} />
+            </TabsContent>
+          )}
+        </Tabs>
       </div>
     </AppLayout>
   );
@@ -673,5 +726,189 @@ const MovementDialog: React.FC<{
         </form>
       </DialogContent>
     </Dialog>
+  );
+};
+
+/** Meio-dia, e não meia-noite: voltar um dia daí nunca atravessa a virada por fuso. */
+const dayBefore = (iso: string) => {
+  const date = new Date(`${iso}T12:00:00`);
+  date.setDate(date.getDate() - 1);
+  return date.toISOString().slice(0, 10);
+};
+
+/**
+ * O que se pagou pelo produto (ao fornecedor). Só o admin e o visualizador
+ * chegam aqui — e o visualizador só vê a lista, sem o formulário.
+ *
+ * Cada pagamento sai do faturamento do painel no dia em que foi pago — por
+ * isso o dia vem antes de tudo, com "hoje" e "ontem" à mão e o calendário
+ * para o resto. Dia no futuro não existe: pagamento ainda não feito é
+ * previsão, e abateria dinheiro que não saiu.
+ *
+ * Lançado não se apaga: a lista é o registro, como o log.
+ */
+const Payments: React.FC<{ product: Product; payments: ProductPayment[]; today: string }> = ({
+  product,
+  payments,
+  today,
+}) => {
+  const { readOnly } = useAuth();
+  const [calendarOpen, setCalendarOpen] = React.useState(false);
+  const form = useForm({ amount: "", paid_on: today, note: "" });
+  const { data, setData, post, processing, reset } = form;
+  const errors = fieldErrors(form.errors);
+
+  const yesterday = dayBefore(today);
+  const custom = data.paid_on !== today && data.paid_on !== yesterday;
+  const total = payments.reduce((acc, payment) => acc + payment.amount, 0);
+
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    post(`/produtos/${product.id}/pagamentos`, { onSuccess: () => reset() });
+  };
+
+  return (
+    <div className="space-y-4">
+      {!readOnly && (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <HandCoins className="size-4 text-muted-foreground" />
+            Lançar pagamento
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <form className="space-y-4" onSubmit={submit}>
+            <Field
+              label="Valor pago"
+              htmlFor="payment_amount"
+              hint="Sai do faturamento do painel no dia do pagamento."
+              error={errors.amount}
+            >
+              <MoneyInput
+                id="payment_amount"
+                value={data.amount}
+                onChange={(value) => setData("amount", value)}
+              />
+            </Field>
+
+            <Field label="Pago em" error={errors.paid_on}>
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    ["Hoje", today],
+                    ["Ontem", yesterday],
+                  ] as const
+                ).map(([label, date]) => (
+                  <Button
+                    key={label}
+                    type="button"
+                    size="sm"
+                    variant={data.paid_on === date ? "default" : "outline"}
+                    aria-pressed={data.paid_on === date}
+                    className="rounded-full px-3.5"
+                    onClick={() => setData("paid_on", date)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+
+                <Dialog open={calendarOpen} onOpenChange={setCalendarOpen}>
+                  <DialogTrigger asChild>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={custom ? "default" : "outline"}
+                      aria-pressed={custom}
+                      className="rounded-full px-3.5"
+                    >
+                      <CalendarDays className="size-4" />
+                      {custom ? dateLabel(data.paid_on).slice(0, 5) : "Outro dia"}
+                    </Button>
+                  </DialogTrigger>
+
+                  <DialogContent>
+                    <DialogHeader>
+                      <DialogTitle>Dia do pagamento</DialogTitle>
+                      <DialogDescription>Toque no dia em que o dinheiro saiu.</DialogDescription>
+                    </DialogHeader>
+
+                    <Calendar
+                      single
+                      max={today}
+                      selected={{ from: data.paid_on, to: data.paid_on }}
+                      onSelect={(range) => {
+                        setData("paid_on", range.from);
+                        setCalendarOpen(false);
+                      }}
+                    />
+                  </DialogContent>
+                </Dialog>
+              </div>
+            </Field>
+
+            <Field
+              label="Observação"
+              htmlFor="payment_note"
+              hint="Opcional. Fornecedor, nota fiscal, forma de pagamento."
+              error={errors.note}
+            >
+              <Textarea
+                id="payment_note"
+                rows={2}
+                value={data.note}
+                onChange={(e) => setData("note", e.target.value)}
+              />
+            </Field>
+
+            <Button
+              type="submit"
+              size="lg"
+              className="w-full"
+              disabled={processing || (parseNumber(data.amount) ?? 0) <= 0}
+            >
+              {processing ? "Lançando..." : "Lançar pagamento"}
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+      )}
+
+      <Card>
+        <CardHeader className="flex-row items-center justify-between">
+          <CardTitle className="text-sm">Pagamentos lançados</CardTitle>
+          {payments.length > 0 && (
+            <span className="text-sm font-semibold tabular-nums">{money(total)}</span>
+          )}
+        </CardHeader>
+        <CardContent>
+          {payments.length === 0 ? (
+            <p className="py-6 text-center text-sm text-muted-foreground">
+              Nenhum pagamento lançado para este produto.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border">
+              {payments.map((payment) => (
+                <li key={payment.id} className="flex items-start justify-between gap-3 py-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium">Pago em {dateLabel(payment.paidOn)}</p>
+                    {payment.note && (
+                      <p className="truncate text-xs text-muted-foreground">{payment.note}</p>
+                    )}
+                    <p className="text-xs text-muted-foreground">
+                      lançado {dateTimeLabel(payment.insertedAt)}
+                      {payment.userName ? ` · ${payment.userName}` : ""}
+                    </p>
+                  </div>
+                  <p className="shrink-0 text-sm font-semibold tabular-nums">
+                    {money(payment.amount)}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
+    </div>
   );
 };

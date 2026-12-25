@@ -7,34 +7,53 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Textarea } from "@/components/ui/input";
 import { Field } from "@/components/ui/label";
 import { toast } from "@/components/ui/sonner";
+import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
+import { useAuth } from "@/hooks/useAuth";
 import { AddressPicker } from "@/components/AddressPicker";
 import { PaymentFields } from "@/components/PaymentFields";
-import { ProductPicker, previewDiscount, type CartItem } from "@/components/ProductPicker";
+import { PaymentMethodPicker } from "@/components/PaymentMethodPicker";
+import type { PaymentMethod } from "@/types";
+import { ProductPicker, cartKey, previewDiscount, priceRange, type CartItem } from "@/components/ProductPicker";
+import { MoneyInput } from "@/components/ui/money-input";
 import { UnitToggle } from "@/components/UnitToggle";
 import { fieldErrors } from "@/lib/errors";
 import {
   dateLabel,
   dateTimeLabel,
   money,
+  moneyInput,
   parseNumber,
+  priceIn,
   toGrams,
+  unitLabel,
   unitPrice,
   weight,
 } from "@/lib/format";
-import type { Order, OrderItem, Product, Unit } from "@/types";
+import type { CustomerOption, Order, OrderItem, Product, Unit } from "@/types";
+import { CustomerPicker } from "@/components/CustomerPicker";
 
 type Props = {
   order: Order;
-  /** Produtos com lote em aberto, para incluir linha nova. */
+  /**
+   * Produtos com lote em aberto, para incluir linha nova — e os que já estão
+   * no pedido, para a faixa de preço de cada linha.
+   */
   products: Product[];
   /** Hoje no fuso da loja: um vencimento novo parte daqui. */
   today: string;
+  /** O cadastro de clientes, para trocar o cliente do pedido. */
+  customers: CustomerOption[];
 };
 
 /**
  * Linha do pedido em edição. `id` existe na linha que já estava no pedido:
- * ela guarda o lote, o preço e o custo da venda, e só o peso muda. Linha sem
- * `id` é nova, com o preço de agora.
+ * ela guarda o lote e o custo da venda, e o preço (`frozen`) enquanto ninguém
+ * o muda. Linha sem `id` é nova.
+ *
+ * Quem gerencia o estoque muda o preço dentro da faixa do produto (`min` a
+ * `max`, por grama), ou passa a linha pelo custo. `price` é o que está no
+ * campo, na unidade do produto; só vai ao servidor se a pessoa mexeu nele.
  */
 type Line = {
   key: string;
@@ -45,7 +64,14 @@ type Line = {
   batchLabel: string | null;
   quantity: string;
   unit: Unit;
-  pricePerGram: number;
+  atCost: boolean;
+  wasAtCost: boolean;
+  frozen: number;
+  price: string;
+  priceUnit: Unit;
+  priceEdited: boolean;
+  min: number | null;
+  max: number | null;
 };
 
 /** Peso como a pessoa leria: 1500g aparece como "1,5" kg. */
@@ -56,8 +82,30 @@ function quantityIn(grams: number, unit: Unit): string {
 
 const gramsOf = (line: Line) => toGrams(parseNumber(line.quantity) ?? 0, line.unit);
 
-function fromItem(item: OrderItem): Line {
+/**
+ * Prévia do preço por grama, com as mesmas regras do servidor: pelo custo é
+ * o valor de custo de agora (ou o que a linha já tinha, se já era); preço
+ * digitado vale o digitado; quem sai do custo sem preço volta ao de venda; o
+ * resto guarda o da venda.
+ */
+function priceOf(line: Line): number {
+  if (line.atCost) return line.wasAtCost ? line.frozen : (line.min ?? line.frozen);
+
+  if (line.priceEdited) {
+    const typed = parseNumber(line.price) ?? 0;
+    return line.priceUnit === "kg" ? typed / 1000 : typed;
+  }
+
+  return line.wasAtCost ? (line.max ?? line.frozen) : line.frozen;
+}
+
+const keyOf = (line: Line) => cartKey({ ...line, pricePerGram: priceOf(line) });
+
+function fromItem(item: OrderItem, products: Product[]): Line {
   const unit: Unit = item.grams >= 1000 ? "kg" : "g";
+  const product = products.find((entry) => entry.id === item.productId);
+  const priceUnit = product?.unit ?? "kg";
+  const range = product ? priceRange(product) : null;
 
   return {
     key: item.id,
@@ -68,7 +116,14 @@ function fromItem(item: OrderItem): Line {
     batchLabel: item.batchLabel,
     quantity: quantityIn(item.grams, unit),
     unit,
-    pricePerGram: item.pricePerGram,
+    atCost: item.atCost,
+    wasAtCost: item.atCost,
+    frozen: item.pricePerGram,
+    price: moneyInput(priceIn(item.pricePerGram, priceUnit)),
+    priceUnit,
+    priceEdited: false,
+    min: product?.minPricePerGram != null ? (range?.min ?? null) : null,
+    max: range?.max ?? null,
   };
 }
 
@@ -83,28 +138,38 @@ function fromItem(item: OrderItem): Line {
  *
  * Quem editou e o que havia antes ficam no log de auditoria, que é do admin.
  */
-export default function OrderEdit({ order, products, today }: Props) {
+export default function OrderEdit({ order, products, today, customers }: Props) {
   const delivery = order.deliveryStatus !== "not_required";
   const paid = order.paidAt !== null;
+  const { managesStock } = useAuth();
 
-  const originals = React.useMemo(() => (order.items ?? []).map(fromItem), [order.items]);
+  const originals = React.useMemo(
+    () => (order.items ?? []).map((item) => fromItem(item, products)),
+    [order.items, products],
+  );
   const [lines, setLines] = React.useState<Line[]>(originals);
 
   const form = useForm({
-    customer_name: order.customerName ?? "",
+    // Mesmo id de antes não muda nada no servidor. Nome só vai para cliente
+    // novo: o `customerName` do pedido é o nome congelado da venda.
+    customer_id: order.customerId ?? "",
+    customer_name: "",
     note: order.note ?? "",
     delivery_address: order.deliveryAddress ?? "",
     delivery_lat: order.deliveryLat === null ? "" : String(order.deliveryLat),
     delivery_lon: order.deliveryLon === null ? "" : String(order.deliveryLon),
     on_credit: order.paymentDueOn !== null,
     payment_due_on: order.paymentDueOn ?? "",
+    down_payment: order.downPayment > 0 ? moneyInput(order.downPayment) : "",
+    payment_method: (order.paymentMethod ?? "") as PaymentMethod | "",
   });
   const { data, setData, put, processing } = form;
   const errors = fieldErrors(form.errors);
 
-  const subtotal = lines.reduce((acc, line) => acc + gramsOf(line) * line.pricePerGram, 0);
+  const subtotal = lines.reduce((acc, line) => acc + gramsOf(line) * priceOf(line), 0);
   const discount = previewDiscount(subtotal, order.discountType, String(order.discountValue));
   const total = Math.max(subtotal - discount, 0);
+  const downPayment = data.on_credit ? (parseNumber(data.down_payment) ?? 0) : 0;
 
   const updateLine = (key: string, changes: Partial<Line>) =>
     setLines((current) =>
@@ -112,12 +177,14 @@ export default function OrderEdit({ order, products, today }: Props) {
     );
 
   /**
-   * O mesmo lote nunca vira duas linhas — é o que o servidor faz. Lote que
-   * já está na lista soma na linha dele; lote de uma linha que a pessoa tirou
-   * nesta edição volta a ser aquela linha, com o preço da venda.
+   * O mesmo lote ao mesmo preço nunca vira duas linhas — é o que o servidor
+   * faz. Lote que já está na lista ao mesmo preço soma na linha dele; lote de
+   * uma linha que a pessoa tirou nesta edição volta a ser aquela linha, com o
+   * preço da venda.
    */
   const addItem = (item: CartItem) => {
-    const current = lines.find((line) => line.batchId === item.batchId);
+    const same = (line: Line) => keyOf(line) === cartKey(item);
+    const current = lines.find(same);
 
     if (current) {
       updateLine(current.key, {
@@ -126,15 +193,17 @@ export default function OrderEdit({ order, products, today }: Props) {
       return;
     }
 
-    const original = originals.find((line) => line.batchId === item.batchId);
+    const original = originals.find(same);
     const unit: Unit = item.grams >= 1000 ? "kg" : "g";
+    const product = products.find((entry) => entry.id === item.productId);
+    const range = product ? priceRange(product) : null;
 
     setLines([
       ...lines,
       original
         ? { ...original, quantity: quantityIn(item.grams, original.unit) }
         : {
-            key: item.batchId,
+            key: cartKey(item),
             id: null,
             productId: item.productId,
             batchId: item.batchId,
@@ -142,7 +211,14 @@ export default function OrderEdit({ order, products, today }: Props) {
             batchLabel: item.batchLabel,
             quantity: quantityIn(item.grams, unit),
             unit,
-            pricePerGram: item.pricePerGram,
+            atCost: item.atCost,
+            wasAtCost: false,
+            frozen: item.pricePerGram,
+            price: item.price ?? moneyInput(priceIn(item.pricePerGram, item.priceUnit)),
+            priceUnit: item.priceUnit,
+            priceEdited: item.price !== null,
+            min: product?.minPricePerGram != null ? (range?.min ?? null) : null,
+            max: range?.max ?? null,
           },
     ]);
   };
@@ -165,25 +241,45 @@ export default function OrderEdit({ order, products, today }: Props) {
         toast.error("Escolha o dia do pagamento da venda a prazo.");
         return;
       }
+
+      if (downPayment > 0 && downPayment >= total - 0.005) {
+        toast.error("A entrada precisa ser menor que o total; pago tudo agora, é à vista.");
+        return;
+      }
     }
 
     // Os itens vão em gramas, como no registro — o servidor não refaz a
     // conversão. Conta paga não manda itens: eles não mudam mais.
     form.transform((current) => ({
       ...current,
+      // Pedido antigo sem cliente pode continuar sem: campo vazio não vai,
+      // e o nome congelado da venda fica como está.
+      customer_id: current.customer_id || undefined,
+      customer_name: current.customer_id ? undefined : current.customer_name || undefined,
+      // Pedido antigo sem forma de pagamento continua editável sem escolher
+      // uma; finalizado não troca a forma (o campo nem aparece).
+      payment_method:
+        current.payment_method === "" || order.finalizedAt ? undefined : current.payment_method,
       ...(paid
         ? {}
         : {
-            items: lines.map((line) =>
-              line.id
-                ? { id: line.id, quantity: String(gramsOf(line)), unit: "g" }
-                : {
-                    product_id: line.productId,
-                    batch_id: line.batchId,
-                    quantity: String(gramsOf(line)),
-                    unit: "g",
-                  },
-            ),
+            items: lines.map((line) => {
+              // Preço só vai se alguém o escolheu: devolver o mesmo número
+              // arredondado para centavos mudaria o preço da venda sem
+              // ninguém ter pedido.
+              const price = !line.atCost && line.priceEdited ? line.price : null;
+              const common = {
+                quantity: String(gramsOf(line)),
+                unit: "g",
+                at_cost: line.atCost,
+                price,
+                price_unit: line.priceUnit,
+              };
+
+              return line.id
+                ? { id: line.id, ...common }
+                : { product_id: line.productId, batch_id: line.batchId, ...common };
+            }),
           }),
     }));
 
@@ -234,14 +330,20 @@ export default function OrderEdit({ order, products, today }: Props) {
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-medium">{line.name}</p>
                             <p className="truncate text-xs text-muted-foreground">
-                              {unitPrice(line.pricePerGram)}/g
+                              {unitPrice(priceIn(priceOf(line), line.priceUnit))}/
+                              {unitLabel(line.priceUnit)}
                               {line.batchLabel ? ` · ${line.batchLabel}` : ""}
                               {line.id ? "" : " · novo"}
                             </p>
+                            {line.atCost && (
+                              <Badge variant="outline" className="mt-1">
+                                pelo custo
+                              </Badge>
+                            )}
                           </div>
 
                           <span className="shrink-0 text-sm font-semibold tabular-nums">
-                            {money(gramsOf(line) * line.pricePerGram)}
+                            {money(gramsOf(line) * priceOf(line))}
                           </span>
 
                           <Button
@@ -277,6 +379,60 @@ export default function OrderEdit({ order, products, today }: Props) {
                             }
                           />
                         </div>
+
+                        {/* "Pelo custo" é desconto: qualquer um que vende
+                            liga. O preço livre dentro da faixa é de quem
+                            gerencia o estoque. Sem faixa conhecida (produto
+                            sem valor de custo), não há o que escolher. */}
+                        {line.max !== null && line.min !== null && (
+                          <div className="grid grid-cols-[1fr_auto] items-center gap-3">
+                            {managesStock ? (
+                              <MoneyInput
+                                aria-label={`Preço de ${line.name} por ${unitLabel(line.priceUnit)}`}
+                                value={
+                                  line.atCost
+                                    ? moneyInput(priceIn(priceOf(line), line.priceUnit))
+                                    : line.price
+                                }
+                                disabled={line.atCost}
+                                onChange={(value) =>
+                                  updateLine(line.key, { price: value, priceEdited: true })
+                                }
+                              />
+                            ) : (
+                              <span />
+                            )}
+                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                              Pelo custo
+                              <Switch
+                                checked={line.atCost}
+                                // Saindo do custo uma linha que veio assim, o
+                                // campo mostra o preço de venda — é o que o
+                                // servidor aplica sem preço escolhido.
+                                onCheckedChange={(checked) =>
+                                  updateLine(
+                                    line.key,
+                                    !checked && line.wasAtCost && line.max !== null
+                                      ? {
+                                          atCost: false,
+                                          price: moneyInput(priceIn(line.max, line.priceUnit)),
+                                          priceEdited: false,
+                                        }
+                                      : { atCost: checked },
+                                  )
+                                }
+                                aria-label={`${line.name} pelo custo`}
+                              />
+                            </label>
+                            {managesStock && (
+                              <p className="col-span-2 text-xs text-muted-foreground">
+                                De {unitPrice(priceIn(line.min, line.priceUnit))} a{" "}
+                                {unitPrice(priceIn(line.max, line.priceUnit))} por{" "}
+                                {unitLabel(line.priceUnit)}.
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -288,7 +444,13 @@ export default function OrderEdit({ order, products, today }: Props) {
               </CardContent>
             </Card>
 
-            <ProductPicker products={products} onAdd={addItem} />
+            {/* A lista traz também os produtos do pedido (para a faixa de
+                cada linha); incluir linha nova é só do que está à venda. */}
+            <ProductPicker
+              products={products.filter((product) => product.active && product.stockGrams > 0)}
+              choosesPrice={managesStock}
+              onAdd={addItem}
+            />
           </>
         )}
 
@@ -296,19 +458,29 @@ export default function OrderEdit({ order, products, today }: Props) {
           <CardContent className="space-y-4 p-4">
             <Field
               label="Cliente"
-              htmlFor="customer_name"
+              htmlFor="customer_id"
               hint={
                 data.on_credit && !paid
                   ? "Obrigatório na venda a prazo: é quem vai pagar."
-                  : "Opcional."
+                  : undefined
               }
-              error={errors.customer_name}
+              error={errors.customer_id ?? errors.customer_name}
             >
-              <Input
-                id="customer_name"
-                value={data.customer_name}
-                onChange={(e) => setData("customer_name", e.target.value)}
-                placeholder="Nome de quem está comprando"
+              <CustomerPicker
+                id="customer_id"
+                customers={customers}
+                fallbackName={order.customerName}
+                value={{
+                  customerId: data.customer_id || null,
+                  newName: data.customer_id ? null : data.customer_name || null,
+                }}
+                onChange={({ customerId, newName }) =>
+                  setData((current) => ({
+                    ...current,
+                    customer_id: customerId ?? "",
+                    customer_name: newName ?? "",
+                  }))
+                }
               />
             </Field>
 
@@ -353,23 +525,36 @@ export default function OrderEdit({ order, products, today }: Props) {
           <CardHeader>
             <CardTitle className="text-sm">Pagamento</CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-4">
+            {order.finalizedAt === null && (
+              <PaymentMethodPicker
+                value={data.payment_method}
+                onChange={(method) => setData("payment_method", method)}
+                error={errors.payment_method}
+              />
+            )}
             {/* Depois da baixa a forma de pagamento é história: trocar o
                 vencimento de uma conta paga reescreveria se ela foi paga em
                 dia. */}
             {paid ? (
               <p className="text-sm text-muted-foreground">
                 A prazo, vencia em {dateLabel(order.paymentDueOn ?? "")}, pago em{" "}
-                {dateTimeLabel(order.paidAt ?? "")}. A forma de pagamento não muda mais.
+                {dateTimeLabel(order.paidAt ?? "")}
+                {order.downPayment > 0 ? ` (entrada de ${money(order.downPayment)} na venda)` : ""}
+                . A forma de pagamento não muda mais.
               </p>
             ) : (
               <PaymentFields
                 today={today}
                 onCredit={data.on_credit}
                 dueOn={data.payment_due_on}
+                downPayment={data.down_payment}
+                total={total}
                 error={errors.payment_due_on}
+                downPaymentError={errors.down_payment}
                 onCreditChange={(value) => setData("on_credit", value)}
                 onDueOnChange={(value) => setData("payment_due_on", value)}
+                onDownPaymentChange={(value) => setData("down_payment", value)}
               />
             )}
           </CardContent>

@@ -51,3 +51,9 @@ config :phoenix_live_view,
 # Sort query params output of verified routes for robust url comparisons
 config :phoenix,
   sort_verified_routes_query_params: true
+
+# Web Push: envio no próprio processo do teste (sem tarefa em segundo plano) e
+# HTTP pelo `Req.Test`, para o teste ver o resultado e nada sair para a rede.
+# As chaves VAPID ficam de fora — cada teste de push liga as suas.
+config :h_stock, :web_push_async, false
+config :h_stock, :web_push_req_options, plug: {Req.Test, Core.Notifications.WebPush}

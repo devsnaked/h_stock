@@ -9,6 +9,12 @@ defmodule Core.Orders.OrderItem do
 
   É o par `price_per_gram` × `cost_per_gram` que dá o lucro da linha — por
   isso a venda diz de qual lote saiu a mercadoria.
+
+  O preço cobrado (`price_per_gram`) fica na faixa do produto do dia da
+  venda: do valor de custo ao preço de venda, que fica guardado em
+  `list_price_per_gram`. Linha **pelo custo** (`at_cost`) é a que foi ao
+  mínimo pelo atalho. Escolher o preço é de quem gerencia o estoque (ver a
+  policy do pedido).
   """
   use Ash.Resource,
     otp_app: :h_stock,
@@ -19,6 +25,10 @@ defmodule Core.Orders.OrderItem do
   sqlite do
     table "order_items"
     repo Core.Repo
+
+    # O SQLite só aceita coluna nova NOT NULL numa tabela com linhas se ela
+    # vier com default — e os itens que já existem foram vendidos pelo preço.
+    migration_defaults at_cost: "false"
 
     references do
       reference :order, on_delete: :delete
@@ -43,16 +53,19 @@ defmodule Core.Orders.OrderItem do
         :total_cost,
         :product_id,
         :batch_id,
-        :order_id
+        :order_id,
+        :at_cost,
+        :list_price_per_gram
       ]
     end
 
     # As duas existem só para a edição do pedido (`Core.Orders.Changes.EditItems`),
-    # que já acerta o estoque do lote na mesma transação. Preço e custo da
-    # grama continuam os congelados na venda: muda o peso, e os totais
-    # acompanham.
-    update :resize do
-      accept [:grams, :total, :total_cost]
+    # que já acerta o estoque do lote na mesma transação. O custo da grama
+    # continua o congelado na venda; muda o peso e, quando a linha passa a
+    # (ou deixa de) ser vendida pelo custo ou ganha preço novo, o preço
+    # cobrado e o preço de venda do dia contra o qual ele é medido.
+    update :revise do
+      accept [:grams, :price_per_gram, :at_cost, :total, :total_cost, :list_price_per_gram]
     end
 
     destroy :destroy do
@@ -61,11 +74,23 @@ defmodule Core.Orders.OrderItem do
   end
 
   policies do
+    # Visualizador enxerga, não age. Os itens nascem com o pedido: se ele pode
+    # registrar (`can_register_orders`), cria os itens daquela venda.
+    policy action_type([:update, :destroy]) do
+      forbid_if actor_attribute_equals(:role, :viewer)
+      authorize_if always()
+    end
+
+    policy [action_type(:create), actor_attribute_equals(:role, :viewer)] do
+      authorize_if actor_attribute_equals(:can_register_orders, true)
+    end
+
     # Mesma régua do pedido a que o item pertence: quem alcança o pedido
     # alcança o que tem dentro dele. O entregador entra por
     # `order.driver_id` — ele precisa conferir o que vai na sacola.
     policy action_type(:read) do
       authorize_if actor_attribute_equals(:role, :admin)
+      authorize_if actor_attribute_equals(:role, :viewer)
       authorize_if actor_attribute_equals(:can_manage_orders, true)
       authorize_if expr(order.user_id == ^actor(:id))
       authorize_if expr(order.driver_id == ^actor(:id))
@@ -102,6 +127,24 @@ defmodule Core.Orders.OrderItem do
       allow_nil? false
       public? true
       constraints min: 0
+    end
+
+    attribute :list_price_per_gram, :decimal do
+      description """
+      O preço de venda do produto (o máximo da faixa) no dia em que a linha
+      entrou no pedido. Com o `price_per_gram`, diz quanto se deixou de
+      faturar escolhendo preço abaixo dele. Vazio nas linhas de antes da faixa.
+      """
+
+      public? true
+      constraints min: 0
+    end
+
+    attribute :at_cost, :boolean do
+      description "Linha vendida pelo valor de custo do produto (o mínimo da faixa)."
+      allow_nil? false
+      default false
+      public? true
     end
 
     attribute :total, :decimal do

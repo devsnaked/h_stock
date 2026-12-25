@@ -15,6 +15,10 @@ defmodule Core.Inventory do
 
   É o custo do lote que permite calcular lucro: a venda copia o custo do lote
   escolhido para o item do pedido.
+
+  O que se **pagou** por um produto (ao fornecedor) é outro registro, o
+  `Core.Inventory.ProductPayment`: dinheiro que saiu, lançado pelo
+  administrador e abatido do faturamento no painel.
   """
   use Ash.Domain, otp_app: :h_stock
 
@@ -42,6 +46,11 @@ defmodule Core.Inventory do
     resource Core.Inventory.StockMovement do
       define :list_movements, action: :read
       define :list_movements_for_product, action: :for_product, args: [:product_id]
+    end
+
+    resource Core.Inventory.ProductPayment do
+      define :list_product_payments, action: :for_product, args: [:product_id]
+      define :register_product_payment, action: :register
     end
   end
 end

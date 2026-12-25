@@ -58,7 +58,7 @@ config :h_stock,
   namespace: Core,
   ecto_repos: [Core.Repo],
   generators: [timestamp_type: :utc_datetime],
-  ash_domains: [Core.Accounts, Core.Inventory, Core.Orders, Core.Audit]
+  ash_domains: [Core.Accounts, Core.Inventory, Core.Orders, Core.Audit, Core.Notifications]
 
 # Configure the endpoint
 config :h_stock, Web.Endpoint,

@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { fieldErrors } from "@/lib/errors";
 import { dateTimeLabel } from "@/lib/format";
+import { PushNotifications, type PushProps } from "@/components/PushNotifications";
 
 type Props = {
   twoFactor: {
@@ -33,9 +34,11 @@ type Props = {
   enrollment?: { qrCode: string; uri: string; secret: string };
   /** Só presente logo após confirmar — é a única vez que aparecem. */
   recoveryCodes?: string[];
+  /** Notificações no celular. Só na tela "de repouso", fora da ativação do 2FA. */
+  push?: PushProps;
 };
 
-export default function Security({ twoFactor, enrollment, recoveryCodes }: Props) {
+export default function Security({ twoFactor, enrollment, recoveryCodes, push }: Props) {
   // Sem 2FA ativo — e com ele sendo exigido — não há para onde voltar: o
   // resto do sistema está fechado. Tirar a seta faz aparecer o menu da conta,
   // que ao menos permite sair. Com a exigência desligada, a tela é só mais
@@ -53,6 +56,12 @@ export default function Security({ twoFactor, enrollment, recoveryCodes }: Props
           <Enabled twoFactor={twoFactor} />
         ) : (
           <Disabled required={twoFactor.required} />
+        )}
+
+        {/* Com o 2FA exigido e ainda não ativo, o sistema está fechado — as
+            notificações esperam a pessoa conseguir entrar. */}
+        {push && !recoveryCodes && !enrollment && (twoFactor.enabled || !twoFactor.required) && (
+          <PushNotifications push={push} />
         )}
       </div>
     </AppLayout>

@@ -47,8 +47,8 @@ defmodule Core.Accounts.Permissions do
   @doc "Todas as seções de dados do painel, na ordem em que a tela as mostra."
   def dashboard_sections, do: @dashboard_sections
 
-  @doc "Se a pessoa abre o painel. Admin sempre; o resto, se o admin liberou."
-  def views_dashboard?(%{role: :admin}), do: true
+  @doc "Se a pessoa abre o painel. Admin e visualizador sempre; o resto, se o admin liberou."
+  def views_dashboard?(%{role: role}) when role in [:admin, :viewer], do: true
   def views_dashboard?(%{can_view_dashboard: true}), do: true
   def views_dashboard?(_user), do: false
 
@@ -59,7 +59,7 @@ defmodule Core.Accounts.Permissions do
   torna `can_view_dashboard` uma chave de verdade, e não só o primeiro de nove
   interruptores independentes.
   """
-  def dashboard_sections(%{role: :admin}), do: @dashboard_sections
+  def dashboard_sections(%{role: role}) when role in [:admin, :viewer], do: @dashboard_sections
 
   def dashboard_sections(%{can_view_dashboard: true, dashboard_sections: sections})
       when is_list(sections) do

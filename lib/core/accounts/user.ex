@@ -1,6 +1,6 @@
 defmodule Core.Accounts.User do
   @moduledoc """
-  Usuário do sistema. Três perfis:
+  Usuário do sistema. Quatro perfis:
 
     * `:admin` — controla estoque, pedidos e os próprios usuários;
     * `:employee` — registra pedidos e, se o admin liberar, também gerencia o
@@ -8,7 +8,12 @@ defmodule Core.Accounts.User do
       (`can_manage_orders`) e o painel da loja (`can_view_dashboard` +
       `dashboard_sections`);
     * `:driver` — entregador. Não registra venda nem enxerga estoque: recebe
-      os pedidos que lhe mandam e marca a saída e a entrega.
+      os pedidos que lhe mandam e marca a saída e a entrega;
+    * `:viewer` — visualizador. Enxerga tudo o que o admin enxerga e não faz
+      nada: as policies de leitura o aceitam como o admin, e as de escrita o
+      recusam explicitamente. Só mexe na própria conta (senha, 2FA, aparelhos)
+      e, se o admin liberar (`can_register_orders`), registra pedidos — só o
+      registro: editar, cancelar, despachar e dar baixa continuam fora.
 
   Não há cadastro público: o registro pela rota de autenticação está desligado
   (`registration_enabled? false`) e quem cria usuário é o admin.
@@ -63,6 +68,9 @@ defmodule Core.Accounts.User do
   sqlite do
     table "users"
     repo Core.Repo
+    # Coluna nova numa tabela com gente: o SQLite só aceita `NOT NULL` com
+    # default no banco.
+    migration_defaults can_register_orders: "false"
   end
 
   code_interface do
@@ -107,6 +115,7 @@ defmodule Core.Accounts.User do
         :role,
         :can_manage_stock,
         :can_manage_orders,
+        :can_register_orders,
         :can_view_dashboard,
         :dashboard_sections
       ]
@@ -131,6 +140,7 @@ defmodule Core.Accounts.User do
         :role,
         :can_manage_stock,
         :can_manage_orders,
+        :can_register_orders,
         :can_view_dashboard,
         :dashboard_sections
       ]
@@ -285,11 +295,15 @@ defmodule Core.Accounts.User do
       authorize_if always()
     end
 
-    # Admin enxerga todo mundo; funcionário só a si mesmo — e os entregadores
-    # ativos, porque é para um deles que ele manda o pedido pronto. O que o
+    # Admin (e o visualizador, que enxerga como ele) vê todo mundo; funcionário
+    # só a si mesmo — e os entregadores ativos, porque é para um deles que ele
+    # manda o pedido pronto. Quem gerencia pedidos alcança os da equipe
+    # inteira, e precisa ver quem vendeu cada um (lista, painel). O que o
     # entregador enxerga da equipe continua sendo só ele mesmo.
     policy action_type(:read) do
       authorize_if actor_attribute_equals(:role, :admin)
+      authorize_if actor_attribute_equals(:role, :viewer)
+      authorize_if actor_attribute_equals(:can_manage_orders, true)
       authorize_if expr(id == ^actor(:id))
       authorize_if expr(role == :driver and active == true and ^actor(:role) != :driver)
     end
@@ -352,7 +366,7 @@ defmodule Core.Accounts.User do
     end
 
     attribute :role, :atom do
-      constraints one_of: [:admin, :employee, :driver]
+      constraints one_of: [:admin, :employee, :driver, :viewer]
       default :employee
       allow_nil? false
       public? true
@@ -370,6 +384,15 @@ defmodule Core.Accounts.User do
     # registrou: ver, cancelar e mandar para o entregador. Mesma régua do
     # estoque — admin já tem por definição, entregador nunca tem.
     attribute :can_manage_orders, :boolean do
+      default false
+      allow_nil? false
+      public? true
+    end
+
+    # A única ação que o visualizador pode ganhar: registrar a venda. Vale só
+    # para ele — admin e funcionário vendem pelo perfil, entregador nunca —, e
+    # `NormalizePermissions` zera a flag nos outros perfis.
+    attribute :can_register_orders, :boolean do
       default false
       allow_nil? false
       public? true

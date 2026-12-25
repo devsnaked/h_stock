@@ -21,6 +21,10 @@ defmodule Web.Endpoint do
     websocket: [connect_info: [session: @session_options]],
     longpoll: [connect_info: [session: @session_options]]
 
+  # Tempo real do app: avisos da equipe, GPS do entregador e o acompanhamento
+  # do cliente. Ver `Web.UserSocket`.
+  socket "/socket", Web.UserSocket, websocket: true, longpoll: false
+
   # Serve at "/" the static files from "priv/static" directory.
   #
   # When code reloading is disabled (e.g., in production),

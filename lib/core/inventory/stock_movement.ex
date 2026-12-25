@@ -71,9 +71,11 @@ defmodule Core.Inventory.StockMovement do
   end
 
   policies do
-    # O histórico é informação de estoque: só quem gerencia estoque enxerga.
+    # O histórico é informação de estoque: só quem gerencia estoque enxerga —
+    # e o visualizador, que enxerga o que o admin enxerga.
     policy action_type(:read) do
       authorize_if actor_attribute_equals(:role, :admin)
+      authorize_if actor_attribute_equals(:role, :viewer)
       authorize_if actor_attribute_equals(:can_manage_stock, true)
     end
 

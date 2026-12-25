@@ -12,8 +12,11 @@ defmodule Core.Application do
       Core.Repo,
       {DNSCluster, query: Application.get_env(:h_stock, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Core.PubSub},
-      # Start a worker by calling: Core.Worker.start_link(arg)
-      # {Core.Worker, arg},
+      # Última posição de cada entregador, para o link de acompanhamento.
+      Core.Tracking.Positions,
+      # Envios de Web Push (`Core.Notifications.notify_user/2`): rodam fora de
+      # quem pediu o aviso, e um envio que falha não derruba nada.
+      {Task.Supervisor, name: Core.Notifications.TaskSupervisor},
       # Start to serve requests, typically the last entry
       Web.Endpoint,
       {AshAuthentication.Supervisor, [otp_app: :h_stock]}

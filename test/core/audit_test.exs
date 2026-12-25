@@ -183,7 +183,7 @@ defmodule Core.AuditTest do
       assert ultima(admin).action == :order_reopened
     end
 
-    test "venda a prazo diz o vencimento, e a baixa diz quem recebeu" do
+    test "venda a prazo diz o vencimento, e a quitação diz quem recebeu e quanto" do
       admin = admin_fixture(name: "Chefe")
       vendedor = user_fixture(name: "Joana")
       product = product_fixture(price_per_gram: "0.10", stock_grams: 1_000)
@@ -197,14 +197,23 @@ defmodule Core.AuditTest do
 
       assert ultima(admin).summary =~ "a prazo, vence em #{Calendar.strftime(due, "%d/%m/%Y")}"
 
-      {:ok, _order} = Orders.mark_paid(order, actor: admin)
+      order = pay(order, actor: admin, amount: "4")
 
-      baixa = ultima(admin)
-      assert baixa.action == :order_paid
-      assert baixa.user_name == "Chefe"
-      assert baixa.subject_label == Orders.code(order)
-      assert baixa.summary =~ "R$ 10,00"
-      assert baixa.summary =~ "Dona Marta"
+      parcela = ultima(admin)
+      assert parcela.action == :order_receipt_attached
+      assert parcela.summary =~ "pagamento de R$ 4,00"
+
+      pay(order, actor: admin)
+
+      # O comprovante vem antes da quitação: é a ordem em que aconteceu.
+      [comprovante, quitacao] = admin |> log() |> Enum.take(-2)
+      assert comprovante.action == :order_receipt_attached
+      assert comprovante.summary =~ "pagamento de R$ 6,00"
+      assert quitacao.action == :order_paid
+      assert quitacao.user_name == "Chefe"
+      assert quitacao.subject_label == Orders.code(order)
+      assert quitacao.summary =~ "R$ 10,00"
+      assert quitacao.summary =~ "Dona Marta"
     end
 
     test "a edição guarda quem editou, o que mudou e o pedido de antes" do

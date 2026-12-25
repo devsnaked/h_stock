@@ -17,6 +17,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { DateRangePicker, type Range } from "@/components/DateRangePicker";
 import { DeliveryBadge } from "@/components/DeliveryBadge";
+import { PaymentBadge } from "@/components/PaymentBadge";
 import { OrdersMap } from "@/components/OrdersMap";
 import {
   ChartCard,
@@ -333,18 +334,41 @@ const Sales: React.FC<{ costs: boolean }> = ({ costs }) => {
 
   const { daily, totals, cancellations } = sales;
 
-  if (totals.orders === 0) {
+  // Pagamento de produto sem venda no período ainda é dinheiro que saiu: o
+  // admin precisa ver o faturamento negativo, não "nenhuma venda".
+  if (totals.orders === 0 && !totals.payments && cancellations.count === 0) {
     return <Empty>Nenhuma venda neste período.</Empty>;
   }
 
+  // O que foi pago pelos produtos (ao fornecedor) sai do faturamento. Só o
+  // admin recebe `payments`/`netRevenue`: para ele o abatimento vira uma
+  // conta à vista, linha a linha; para os outros o card é o das vendas.
+  const payments = totals.payments;
+
   return (
     <>
-      <div className="grid grid-cols-2 gap-3">
-        <Stat
-          label="Faturamento"
-          value={money(totals.revenue)}
-          hint={`${totals.orders} ${totals.orders === 1 ? "pedido" : "pedidos"}`}
+      {payments !== undefined && (
+        <NetRevenue
+          revenue={totals.revenue}
+          payments={payments}
+          net={totals.netRevenue ?? totals.revenue - payments}
         />
+      )}
+
+      <div className="grid grid-cols-2 gap-3">
+        {payments === undefined ? (
+          <Stat
+            label="Faturamento"
+            value={money(totals.revenue)}
+            hint={`${totals.orders} ${totals.orders === 1 ? "pedido" : "pedidos"}`}
+          />
+        ) : (
+          <Stat
+            label="Pedidos"
+            value={String(totals.orders)}
+            hint={`${money(totals.revenue)} em vendas`}
+          />
+        )}
         <Stat
           label="Ticket médio"
           value={money(totals.ticket)}
@@ -356,6 +380,15 @@ const Sales: React.FC<{ costs: boolean }> = ({ costs }) => {
         />
       </div>
 
+      {/* À vista é dinheiro no caixa; a prazo é venda que ainda vai entrar
+          (a seção "A prazo" diz quando). */}
+      <Card>
+        <CardContent className="grid grid-cols-2 gap-2 p-4">
+          <Tally label="À vista" value={money(totals.cash)} />
+          <Tally label="A prazo" value={money(totals.credit)} />
+        </CardContent>
+      </Card>
+
       {totals.profit !== undefined && (
         <Stat
           label="Lucro"
@@ -364,6 +397,32 @@ const Sales: React.FC<{ costs: boolean }> = ({ costs }) => {
           icon={TrendingUp}
         />
       )}
+
+      {/* A faixa de preço: o que se deixou de faturar vendendo abaixo do
+          preço de venda do dia, e o que saiu pelo valor de custo. Só para
+          quem escolhe o preço — o servidor nem manda para os outros. */}
+      {totals.pricing &&
+        (totals.pricing.belowList.items > 0 || totals.pricing.atCost.items > 0) && (
+          <Card>
+            <CardContent className="space-y-2 p-4">
+              <p className="text-xs text-muted-foreground">Preço escolhido na venda</p>
+              <div className="grid grid-cols-2 gap-2">
+                <Tally
+                  label={`Abaixo do preço de venda (${totals.pricing.belowList.items} ${
+                    totals.pricing.belowList.items === 1 ? "item" : "itens"
+                  })`}
+                  value={money(totals.pricing.belowList.amount)}
+                />
+                <Tally
+                  label={`Pelo custo (${totals.pricing.atCost.items} ${
+                    totals.pricing.atCost.items === 1 ? "item" : "itens"
+                  })`}
+                  value={money(totals.pricing.atCost.total)}
+                />
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
       <ChartCard
         title="Vendas por dia"
@@ -418,7 +477,7 @@ const Receivables: React.FC = () => {
           }
         />
         <Stat
-          to="/pedidos?pagamento=pendente"
+          to="/pedidos?pagamento=vencidos"
           label="Vencido"
           value={money(overdue.total)}
           hint={
@@ -589,7 +648,10 @@ const Delivery: React.FC = () => {
             chegou continua sendo problema hoje. */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-border bg-muted/50 p-3 text-xs">
           <Link href="/pedidos?entrega=pendentes" className="underline underline-offset-4">
-            {now.toDeliver} na rua agora
+            {now.pending} a entregar
+          </Link>
+          <Link href="/pedidos?entrega=caminho" className="underline underline-offset-4">
+            {now.outForDelivery} a caminho
           </Link>
           <span className="text-muted-foreground">
             {now.deliveredToday} {now.deliveredToday === 1 ? "entregue" : "entregues"} hoje
@@ -761,7 +823,10 @@ const Recent: React.FC = () => {
                   {order.status === "cancelled" ? (
                     <Badge variant="destructive">cancelado</Badge>
                   ) : (
-                    <DeliveryBadge order={order} />
+                    <div className="flex flex-wrap justify-end gap-1">
+                      <PaymentBadge order={order} />
+                      <DeliveryBadge order={order} />
+                    </div>
                   )}
                 </div>
               </Link>
@@ -772,6 +837,42 @@ const Recent: React.FC = () => {
     </Card>
   );
 };
+
+/**
+ * O faturamento do admin como conta: vendas, menos o que se pagou pelos
+ * produtos no período, igual ao líquido. O abatimento é uma linha com o mesmo
+ * peso das outras — escondido numa dica, o número que mais mexe no resultado
+ * passava despercebido.
+ */
+const NetRevenue: React.FC<{ revenue: number; payments: number; net: number }> = ({
+  revenue,
+  payments,
+  net,
+}) => (
+  <Card>
+    <CardContent className="space-y-3 p-4">
+      <div>
+        <p className="text-xs text-muted-foreground">Faturamento líquido</p>
+        <p className="mt-1 text-2xl font-semibold tabular-nums">{money(net)}</p>
+      </div>
+      <dl className="space-y-1.5 border-t border-border pt-3 text-sm">
+        <div className="flex items-baseline justify-between gap-3">
+          <dt className="text-muted-foreground">Vendas</dt>
+          <dd className="tabular-nums">{money(revenue)}</dd>
+        </div>
+        <div className="flex items-baseline justify-between gap-3">
+          <dt className="text-muted-foreground">Pago em produtos</dt>
+          <dd className="font-semibold tabular-nums">− {money(payments)}</dd>
+        </div>
+      </dl>
+      {revenue > 0 && payments > 0 && (
+        <p className="text-xs text-muted-foreground">
+          Os pagamentos levaram {Math.round((payments / revenue) * 100)}% das vendas.
+        </p>
+      )}
+    </CardContent>
+  </Card>
+);
 
 /** Número seco de um recorte — o gráfico ao lado explica, este só conta. */
 const Tally: React.FC<{ label: string; value: number | string; alert?: boolean }> = ({

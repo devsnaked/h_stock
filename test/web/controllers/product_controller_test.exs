@@ -42,6 +42,7 @@ defmodule Web.ProductControllerTest do
           "name" => "Amêndoa",
           "unit" => "kg",
           "price" => "78,50",
+          "min_price" => "60,00",
           "min_stock" => "1",
           "initial_stock" => "3,5"
         })
@@ -50,8 +51,22 @@ defmodule Web.ProductControllerTest do
       product = Ash.get!(Product, id, authorize?: false)
 
       assert Decimal.equal?(product.price_per_gram, "0.0785")
+      assert Decimal.equal?(product.min_price_per_gram, "0.06")
       assert Decimal.equal?(product.min_stock_grams, 1_000)
       assert Decimal.equal?(product.stock_grams, 3_500)
+    end
+
+    test "valor de custo acima do preço de venda volta com erro no campo", %{conn: conn} do
+      conn =
+        post(conn, ~p"/produtos", %{
+          "name" => "Invertido",
+          "unit" => "kg",
+          "price" => "50,00",
+          "min_price" => "60,00"
+        })
+
+      assert redirected_to(conn) == ~p"/produtos/novo"
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "não pode passar do preço de venda"
     end
 
     test "número inválido volta com erro no campo", %{conn: conn} do

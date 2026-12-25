@@ -17,8 +17,13 @@ type Props = { product: Product | null };
 type Form = {
   name: string;
   unit: Unit;
-  /** Preço na unidade escolhida; o servidor converte para preço por grama. */
+  /**
+   * Preço de venda na unidade escolhida — o máximo da faixa e o que o balcão
+   * cobra. O servidor converte para preço por grama.
+   */
   price: string;
+  /** Valor de custo: o mínimo por que o produto pode ser vendido. */
+  min_price: string;
   min_stock: string;
   initial_stock: string;
   /** Custo do estoque inicial, na unidade escolhida. */
@@ -36,6 +41,10 @@ export default function ProductForm({ product }: Props) {
     price: product
       ? moneyInput(priceIn(product.pricePerGram, product.unit))
       : "",
+    min_price:
+      product?.minPricePerGram != null
+        ? moneyInput(priceIn(product.minPricePerGram, product.unit))
+        : "",
     min_stock: product
       ? String(product.unit === "kg" ? product.minStockGrams / 1000 : product.minStockGrams)
       : "",
@@ -89,13 +98,13 @@ export default function ProductForm({ product }: Props) {
             </Field>
 
             <Field
-              label={`Preço por ${unitLabel(data.unit)}`}
+              label={`Preço de venda por ${unitLabel(data.unit)} (máximo)`}
               htmlFor="price"
               error={errors.price_per_gram ?? errors.price}
               hint={
                 data.unit === "kg"
-                  ? "Ex.: 62,00 por kg equivale a R$ 0,062 por grama."
-                  : "Ex.: 0,85 por grama."
+                  ? "O que o balcão cobra, e o máximo do pedido. Ex.: 62,00 por kg."
+                  : "O que o balcão cobra, e o máximo do pedido. Ex.: 0,85 por grama."
               }
             >
               <MoneyInput
@@ -104,6 +113,24 @@ export default function ProductForm({ product }: Props) {
                 value={data.price}
                 onChange={(value) => setData("price", value)}
                 aria-invalid={Boolean(errors.price_per_gram ?? errors.price)}
+              />
+            </Field>
+
+            {/* A faixa do pedido: quem gerencia o estoque escolhe o preço de
+                cada linha entre este e o de venda. Não é o custo do lote —
+                o lucro continua saindo do que a compra custou. */}
+            <Field
+              label={`Valor de custo por ${unitLabel(data.unit)} (mínimo)`}
+              htmlFor="min_price"
+              error={errors.min_price_per_gram ?? errors.min_price}
+              hint="O menor preço pelo qual o produto pode ser vendido no pedido."
+            >
+              <MoneyInput
+                id="min_price"
+                required
+                value={data.min_price}
+                onChange={(value) => setData("min_price", value)}
+                aria-invalid={Boolean(errors.min_price_per_gram ?? errors.min_price)}
               />
             </Field>
 
@@ -142,10 +169,10 @@ export default function ProductForm({ product }: Props) {
                 {/* Sem custo não há lucro: o campo aparece junto do estoque
                     inicial, e não numa tela separada depois. */}
                 <Field
-                  label={`Custo do estoque inicial (por ${unitLabel(data.unit)})`}
+                  label={`Quanto pagou no estoque inicial (por ${unitLabel(data.unit)})`}
                   htmlFor="initial_cost"
                   error={errors.initial_cost_per_gram ?? errors.initial_cost}
-                  hint="Quanto essa mercadoria custou. Sem isso o lucro dela sai cheio."
+                  hint="O custo desse primeiro lote. É dele que sai o lucro; sem isso, o lucro sai cheio."
                 >
                   <MoneyInput
                     id="initial_cost"

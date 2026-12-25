@@ -1,13 +1,23 @@
-# Produção do h_stock numa máquina só.
+# Produção do h_stock numa máquina só — uma ou mais lojas.
 #
 #   cp .env.prod.example .env.prod   # e preencha
-#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker network create h_stock_prod
+#   docker compose -p h_stock -f docker-compose.prod.yml --profile proxy up -d --build
 #
-# São dois containers: a aplicação (release Elixir) e o Caddy, que termina o
-# TLS e repassa. A aplicação não publica porta nenhuma para fora — só o Caddy
-# é alcançável pela internet.
+# (o `./deploy.sh` faz isso tudo, para cada loja.)
 #
-# O banco é um arquivo SQLite no volume `h_stock_data`. É ele o sistema
+# Cada loja é um projeto do compose com este mesmo arquivo: a loja principal é
+# o projeto `h_stock` (container `h_stock`, `.env.prod`), e as outras são
+# `h_stock_<loja>` (container `h_stock_<loja>`, `.env.prod.<loja>`). Quem diz
+# qual é qual são `APP_CONTAINER` e `APP_ENV_FILE`, passados pelo script.
+#
+# O Caddy é um só, da loja principal (perfil `proxy`): termina o TLS das lojas
+# todas e repassa cada domínio ao container da sua loja, **pelo nome do
+# container** — nunca por `app`, que é o nome do serviço em todos os projetos e
+# resolveria para qualquer um deles na rede compartilhada.
+#
+# O banco de cada loja é um arquivo SQLite no volume `h_stock_data` do projeto
+# dela (`h_stock_h_stock_data`, `h_stock_<loja>_h_stock_data`). É ele o sistema
 # inteiro: sem esse volume, uma recriação de container leva junto os pedidos.
 # Um volume, uma máquina — SQLite não escala para dois nós.
 
@@ -15,9 +25,9 @@ services:
   app:
     build: .
     image: h_stock:latest
-    container_name: h_stock
+    container_name: ${APP_CONTAINER:-h_stock}
     restart: unless-stopped
-    env_file: .env.prod
+    env_file: ${APP_ENV_FILE:-.env.prod}
     volumes:
       - h_stock_data:/data
     # O container migra e sobe sozinho (`rel/overlays/bin/start`); o
@@ -34,6 +44,7 @@ services:
   caddy:
     image: caddy:2-alpine
     container_name: h_stock_caddy
+    profiles: ["proxy"]
     restart: unless-stopped
     env_file: .env.prod
     ports:
@@ -42,6 +53,8 @@ services:
       - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Um arquivo por loja além da principal, gerado pelo `deploy.sh`.
+      - ./lojas:/etc/caddy/lojas:ro
       # Onde ficam os certificados. Sem persistir, cada recriação pede
       # certificado novo ao Let's Encrypt — e há limite de emissões.
       - caddy_data:/data
@@ -57,6 +70,9 @@ volumes:
   caddy_data:
   caddy_config:
 
+# Compartilhada pelas lojas e pelo Caddy, e por isso de fora de qualquer
+# projeto: o `deploy.sh` a cria se não existir.
 networks:
   h_stock_prod:
     name: h_stock_prod
+    external: true

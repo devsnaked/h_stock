@@ -75,11 +75,13 @@ defmodule Core.Audit.Entry do
   end
 
   policies do
-    # O log é do administrador e de mais ninguém. O plug `RequireAdmin` manda
-    # os outros de volta com um aviso; esta policy é o que realmente fecha a
-    # porta, inclusive para quem chegar por outro caminho que não a tela.
+    # O log é do administrador — e do visualizador, que enxerga o que o admin
+    # enxerga. O plug `RequireAdmin` manda os outros de volta com um aviso;
+    # esta policy é o que realmente fecha a porta, inclusive para quem chegar
+    # por outro caminho que não a tela.
     policy action_type(:read) do
       authorize_if actor_attribute_equals(:role, :admin)
+      authorize_if actor_attribute_equals(:role, :viewer)
     end
 
     # Escrita nasce por dentro das ações de estoque e de pedido, que já
@@ -106,6 +108,7 @@ defmodule Core.Audit.Entry do
                     :stock_return,
                     :stock_adjusted,
                     :stock_cost_corrected,
+                    :product_payment_registered,
                     :order_registered,
                     :order_cancelled,
                     :order_driver_assigned,
@@ -113,7 +116,10 @@ defmodule Core.Audit.Entry do
                     :order_delivered,
                     :order_reopened,
                     :order_paid,
-                    :order_updated
+                    :order_updated,
+                    :order_receipt_attached,
+                    :order_receipt_removed,
+                    :order_finalized
                   ]
     end
 

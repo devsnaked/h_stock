@@ -1,6 +1,21 @@
 import * as React from "react";
-import { Link, useForm } from "@inertiajs/react";
-import { Bike, CalendarClock, MapPin, Navigation, Pencil } from "lucide-react";
+import { Link, router, useForm } from "@inertiajs/react";
+import { toast } from "sonner";
+import {
+  BadgeCheck,
+  Bike,
+  CalendarClock,
+  Circle,
+  CircleCheck,
+  FileText,
+  Image as ImageIcon,
+  MapPin,
+  Navigation,
+  Paperclip,
+  Pencil,
+  Share2,
+  Trash2,
+} from "lucide-react";
 import { AppLayout } from "@/layouts/AppLayout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -18,6 +33,17 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -27,15 +53,29 @@ import {
 import { DeliveryBadge } from "@/components/DeliveryBadge";
 import { PaymentBadge } from "@/components/PaymentBadge";
 import { AddressMap } from "@/components/AddressMap";
+import { MoneyInput } from "@/components/ui/money-input";
+import { PAYMENT_METHOD_LABEL, PaymentMethodPicker } from "@/components/PaymentMethodPicker";
 import { useAuth } from "@/hooks/useAuth";
-import { dateLabel, dateTimeLabel, money, unitPrice, weight } from "@/lib/format";
-import type { Driver, Order } from "@/types";
+import { fieldErrors } from "@/lib/errors";
+import {
+  dateLabel,
+  dateTimeLabel,
+  fileSize,
+  money,
+  moneyInput,
+  parseNumber,
+  unitPrice,
+  weight,
+} from "@/lib/format";
+import { prepareReceipt } from "@/lib/receipt";
+import { shareTrackingLink } from "@/lib/share";
+import type { Driver, Order, PaymentMethod, PaymentReceipt } from "@/types";
 
-type Props = { order: Order; drivers: Driver[] };
+type Props = { order: Order; drivers: Driver[]; receiptMaxBytes: number };
 
-export default function OrderShow({ order, drivers }: Props) {
+export default function OrderShow({ order, drivers, receiptMaxBytes }: Props) {
   const cancelled = order.status === "cancelled";
-  const { isDriver } = useAuth();
+  const { isDriver, readOnly } = useAuth();
 
   return (
     <AppLayout
@@ -58,10 +98,29 @@ export default function OrderShow({ order, drivers }: Props) {
           <Delivery order={order} drivers={drivers} />
         )}
 
-        {/* Venda a prazo: quando vence e se já entrou. Fica logo abaixo da
-            entrega porque, num pedido a prazo, dar baixa é a outra coisa que
-            se vem fazer nesta tela. */}
+        {/* Link do cliente: só chega para o balcão, e só vale mandar enquanto
+            o pedido está na rua. */}
+        {!cancelled && order.deliveryStatus === "out_for_delivery" && order.trackingPath && (
+          <TrackingLink order={order} trackingPath={order.trackingPath} />
+        )}
+
+        {/* Venda a prazo: quando vence, quanto já entrou e quanto falta. Fica
+            logo abaixo da entrega porque, num pedido a prazo, receber é a
+            outra coisa que se vem fazer nesta tela. */}
         {order.paymentDueOn !== null && <Payment order={order} />}
+
+        {/* Comprovantes: o campo só chega para quem gerencia pedidos. */}
+        {order.receipts !== undefined && (
+          <Receipts order={order} receipts={order.receipts} maxBytes={receiptMaxBytes} />
+        )}
+
+        {/* Finalizar: o mesmo público dos comprovantes (quem gerencia pedidos),
+            que é quem confere se o dinheiro entrou. O visualizador vê a
+            situação na linha "Situação" — o cartão é só a ação. */}
+        {!cancelled &&
+          !readOnly &&
+          order.finalizedAt === null &&
+          order.receipts !== undefined && <Finalize order={order} receipts={order.receipts} />}
 
         <Card>
           <CardHeader>
@@ -77,6 +136,11 @@ export default function OrderShow({ order, drivers }: Props) {
                       {weight(item.grams)} × {unitPrice(item.pricePerGram)}/g
                       {item.batchLabel ? ` · ${item.batchLabel}` : ""}
                     </p>
+                    {item.atCost && (
+                      <Badge variant="outline" className="mt-1">
+                        pelo custo
+                      </Badge>
+                    )}
                     {item.totalCost !== undefined && (
                       <p className="text-xs text-muted-foreground">
                         custo {money(item.totalCost)}
@@ -129,9 +193,31 @@ export default function OrderShow({ order, drivers }: Props) {
 
         <Card>
           <CardContent className="space-y-2 p-4 text-sm">
-            <Row label="Cliente" value={order.customerName ?? "não informado"} />
+            <Row
+              label="Cliente"
+              value={
+                order.customerId ? (
+                  <Link
+                    href={`/clientes/${order.customerId}`}
+                    className="underline underline-offset-4"
+                  >
+                    {order.customerName ?? "ver cliente"}
+                  </Link>
+                ) : (
+                  (order.customerName ?? "não informado")
+                )
+              }
+            />
             <Row label="Registrado por" value={order.userName ?? "—"} />
-            {order.paymentDueOn === null && <Row label="Pagamento" value="à vista" />}
+            <Row
+              label="Pagamento"
+              value={[
+                order.paymentDueOn === null ? "à vista" : "a prazo",
+                order.paymentMethod && PAYMENT_METHOD_LABEL[order.paymentMethod],
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            />
             {order.deliveryStatus === "not_required" && (
               <Row label="Entrega" value="retirada no balcão" />
             )}
@@ -141,11 +227,19 @@ export default function OrderShow({ order, drivers }: Props) {
               value={
                 cancelled ? (
                   <Badge variant="destructive">cancelado</Badge>
+                ) : order.finalizedAt ? (
+                  <Badge>finalizado</Badge>
                 ) : (
-                  <Badge>concluído</Badge>
+                  <Badge variant="outline">a finalizar</Badge>
                 )
               }
             />
+            {order.finalizedAt && (
+              <Row
+                label="Finalizado"
+                value={`${order.finalizedByName ?? "—"} · ${dateTimeLabel(order.finalizedAt)}`}
+              />
+            )}
 
             {/* Só o admin recebe estes campos — para os outros o servidor nem
                 os manda. O que havia antes de cada edição está no log. */}
@@ -167,8 +261,8 @@ export default function OrderShow({ order, drivers }: Props) {
         </Card>
 
         {/* O entregador abre esta tela para saber para onde ir; editar e
-            cancelar venda são do balcão. */}
-        {!cancelled && !isDriver && (
+            cancelar venda são do balcão (e o visualizador só consulta). */}
+        {!cancelled && !isDriver && !readOnly && (
           <div className="grid gap-2">
             <Button asChild variant="outline" className="w-full">
               <Link href={`/pedidos/${order.id}/editar`}>
@@ -185,85 +279,440 @@ export default function OrderShow({ order, drivers }: Props) {
 }
 
 /**
- * Venda a prazo: o dia combinado, a baixa e o botão de dar baixa.
- *
- * Baixa é do balcão — o entregador abre esta tela para entregar, não para
- * receber. Pedido cancelado mostra o vencimento só como histórico: não deve
- * nada, então não há o que receber.
+ * Fechar o pedido: o gestor confere e finaliza. A lista mostra o que falta,
+ * na ordem em que costuma faltar; o botão só acende quando nada falta (o
+ * servidor confere de novo — a lista é para a pessoa saber o que fazer).
+ * Comprovante é sempre exigido — em dinheiro, a foto das notas serve.
+ * Pedido antigo, sem forma de pagamento, a escolhe no diálogo.
  */
-const Payment: React.FC<{ order: Order }> = ({ order }) => {
-  const { isDriver } = useAuth();
-  const open = order.status === "completed" && order.paidAt === null;
+const Finalize: React.FC<{ order: Order; receipts: PaymentReceipt[] }> = ({
+  order,
+  receipts,
+}) => {
+  const [open, setOpen] = React.useState(false);
+  const form = useForm({ payment_method: (order.paymentMethod ?? "") as PaymentMethod | "" });
+  const method = form.data.payment_method === "" ? null : form.data.payment_method;
+
+  const delivered = order.deliveryStatus === "delivered" || order.deliveryStatus === "not_required";
+  const paid = order.paymentDueOn === null || order.paidAt !== null;
+  const receiptOk = receipts.length > 0;
+
+  const checks = [
+    {
+      ok: delivered,
+      label: order.deliveryStatus === "not_required" ? "Retirada no balcão" : "Entrega concluída",
+    },
+    ...(order.paymentDueOn !== null
+      ? [
+          {
+            ok: paid,
+            label: paid
+              ? "Comprovantes cobrem o restante"
+              : `Comprovantes cobrem o restante (falta ${money(order.balanceDue)})`,
+          },
+        ]
+      : []),
+    {
+      ok: receiptOk,
+      label:
+        method === "cash" ? "Comprovante anexado (foto do dinheiro serve)" : "Comprovante anexado",
+    },
+    ...(order.paymentMethod === null
+      ? [{ ok: method !== null, label: "Forma de pagamento (escolha ao finalizar)" }]
+      : []),
+  ];
+
+  // A forma de pagamento ainda pode ser escolhida no diálogo; o resto não se resolve aqui.
+  const ready = delivered && paid && receiptOk;
 
   return (
     <Card>
-      <CardHeader className="flex-row items-center justify-between">
+      <CardHeader>
         <CardTitle className="flex items-center gap-2 text-sm">
-          <CalendarClock className="size-4 text-muted-foreground" />
-          Pagamento a prazo
+          <BadgeCheck className="size-4 text-muted-foreground" />
+          Finalizar pedido
         </CardTitle>
-        <PaymentBadge order={order} />
       </CardHeader>
 
-      <CardContent className="space-y-3 text-sm">
-        <Row label="Vence em" value={dateLabel(order.paymentDueOn ?? "")} />
-        {order.paidAt !== null && <Row label="Pago em" value={dateTimeLabel(order.paidAt)} />}
+      <CardContent className="space-y-3">
+        <ul className="space-y-1.5 text-sm">
+          {checks.map((check) => (
+            <li key={check.label} className="flex items-center gap-2">
+              {check.ok ? (
+                <CircleCheck className="size-4 shrink-0 text-success" />
+              ) : (
+                <Circle className="size-4 shrink-0 text-muted-foreground" />
+              )}
+              <span className={check.ok ? "" : "text-muted-foreground"}>{check.label}</span>
+            </li>
+          ))}
+        </ul>
 
-        {order.paymentOverdue && (
-          <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-foreground">
-            O dia combinado já passou e o pagamento ainda não foi registrado.
-          </p>
-        )}
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogTrigger asChild>
+            <Button className="h-11 w-full" disabled={!ready}>
+              Finalizar pedido
+            </Button>
+          </DialogTrigger>
 
-        {open && !isDriver && <MarkPaidDialog order={order} />}
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Finalizar o pedido {order.code}?</DialogTitle>
+              <DialogDescription>
+                O pedido fecha com o seu nome: a forma de pagamento e os comprovantes não mudam
+                mais, e a entrega não volta para a fila.
+              </DialogDescription>
+            </DialogHeader>
+
+            {order.paymentMethod === null && (
+              <PaymentMethodPicker
+                value={form.data.payment_method}
+                onChange={(value) => form.setData("payment_method", value)}
+                error={fieldErrors(form.errors).payment_method}
+              />
+            )}
+
+            <DialogFooter>
+              <DialogClose asChild>
+                <Button variant="outline">Voltar</Button>
+              </DialogClose>
+              <Button
+                disabled={form.processing || method === null || !ready}
+                onClick={() =>
+                  form.post(`/pedidos/${order.id}/finalizar`, {
+                    preserveScroll: true,
+                    onSuccess: () => setOpen(false),
+                  })
+                }
+              >
+                {form.processing ? "Finalizando..." : "Finalizar"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </CardContent>
     </Card>
   );
 };
 
 /**
- * Dar baixa pede confirmação — não há desfazer na tela, e um toque errado
- * deixaria de cobrar quem ainda deve. É uma folha (`Dialog`), e não o
- * `AlertDialog`, porque receber não é destrutivo: o botão é o principal, não
- * o vermelho.
+ * O link de acompanhamento do cliente: o botão principal manda pelo
+ * compartilhar do celular (WhatsApp, SMS…); o outro abre a mesma página que o
+ * cliente vê, para conferir. Só chega a quem vende — o servidor não manda
+ * `trackingPath` para o entregador nem para o visualizador que só consulta.
  */
-const MarkPaidDialog: React.FC<{ order: Order }> = ({ order }) => {
-  const [open, setOpen] = React.useState(false);
-  const { post, processing } = useForm({});
+const TrackingLink: React.FC<{ order: Order; trackingPath: string }> = ({
+  order,
+  trackingPath,
+}) => (
+  <Card>
+    <CardContent className="space-y-3 p-4">
+      <div className="flex items-start gap-3">
+        <Navigation className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+        <p className="text-sm">
+          O pedido está a caminho. Mande o link para o cliente acompanhar o entregador no mapa.
+        </p>
+      </div>
+      <div className="grid grid-cols-[1fr_auto] gap-2">
+        <Button className="h-11" onClick={() => void shareTrackingLink({ ...order, trackingPath })}>
+          <Share2 className="size-4" />
+          Enviar link ao cliente
+        </Button>
+        <Button asChild variant="outline" className="h-11">
+          <a href={trackingPath} target="_blank" rel="noopener">
+            Abrir
+          </a>
+        </Button>
+      </div>
+    </CardContent>
+  </Card>
+);
+
+/**
+ * Venda a prazo: o dia combinado, quanto já entrou e quanto falta.
+ *
+ * Receber é anexar comprovante com o valor pago (cartão de comprovantes);
+ * quando os comprovantes cobrem o restante, o servidor marca o pedido como
+ * quitado. Pedido cancelado mostra o vencimento só como histórico.
+ */
+const Payment: React.FC<{ order: Order }> = ({ order }) => (
+  <Card>
+    <CardHeader className="flex-row items-center justify-between">
+      <CardTitle className="flex items-center gap-2 text-sm">
+        <CalendarClock className="size-4 text-muted-foreground" />
+        Pagamento a prazo
+      </CardTitle>
+      <PaymentBadge order={order} />
+    </CardHeader>
+
+    <CardContent className="space-y-3 text-sm">
+      <Row label="Vence em" value={dateLabel(order.paymentDueOn ?? "")} />
+      {/* A entrada foi paga no balcão, na venda; os comprovantes abatem o
+          resto aos poucos. Restante é o que ainda falta. */}
+      {order.downPayment > 0 && (
+        <Row label="Entrada (paga na venda)" value={money(order.downPayment)} />
+      )}
+      {order.amountReceived > 0 && (
+        <Row label="Recebido (comprovantes)" value={money(order.amountReceived)} />
+      )}
+      {(order.downPayment > 0 || order.amountReceived > 0) && (
+        <Row label="Restante" value={money(order.balanceDue)} />
+      )}
+      {order.paidAt !== null && <Row label="Quitado em" value={dateTimeLabel(order.paidAt)} />}
+
+      {order.paymentOverdue && (
+        <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-foreground">
+          O dia combinado já passou e ainda faltam {money(order.balanceDue)}. Quando o cliente
+          pagar, anexe o comprovante com o valor.
+        </p>
+      )}
+    </CardContent>
+  </Card>
+);
+
+/**
+ * Comprovantes de pagamento: a foto ou o PDF que o cliente mandou (em
+ * dinheiro, a foto das notas).
+ *
+ * A prazo, com saldo em aberto, cada comprovante leva o valor pago, que sai
+ * do restante — escolher o arquivo abre a folha que pergunta quanto. O
+ * servidor confere o valor de novo e quita o pedido quando cobre tudo.
+ *
+ * Tocar no arquivo abre em outra aba (o navegador do celular já sabe mostrar
+ * foto e PDF). A foto é reduzida aqui antes de subir — ver `prepareReceipt`.
+ * Remover pede confirmação: o arquivo não volta, só a linha no log.
+ */
+const Receipts: React.FC<{ order: Order; receipts: PaymentReceipt[]; maxBytes: number }> = ({
+  order,
+  receipts,
+  maxBytes,
+}) => {
+  const { readOnly } = useAuth();
+  const input = React.useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = React.useState(false);
+  // Arquivo já preparado esperando o valor pago (só a prazo, com saldo).
+  const [pending, setPending] = React.useState<File | null>(null);
+  const [amount, setAmount] = React.useState("");
+
+  const credit = order.paymentDueOn !== null && order.status !== "cancelled";
+  const asksAmount = credit && order.balanceDue > 0;
+
+  const parsedAmount = parseNumber(amount);
+  const amountError =
+    parsedAmount === null || parsedAmount <= 0
+      ? "Informe quanto o cliente pagou."
+      : Math.round(parsedAmount * 100) > Math.round(order.balanceDue * 100)
+        ? `Passa do restante (${money(order.balanceDue)}).`
+        : undefined;
+
+  const send = (file: File, paid: string | null) => {
+    setUploading(true);
+    router.post(
+      `/pedidos/${order.id}/comprovantes`,
+      paid === null ? { file } : { file, amount: paid },
+      {
+        forceFormData: true,
+        preserveScroll: true,
+        onSuccess: () => setPending(null),
+        onFinish: () => setUploading(false),
+      },
+    );
+  };
+
+  const pick = async (picked: File | undefined) => {
+    if (!picked) return;
+    setUploading(true);
+
+    const file = await prepareReceipt(picked);
+    setUploading(false);
+
+    if (file.size > maxBytes) {
+      toast.error(`O arquivo tem ${fileSize(file.size)}; o limite é ${fileSize(maxBytes)}.`);
+      return;
+    }
+
+    if (asksAmount) {
+      setAmount(moneyInput(order.balanceDue));
+      setPending(file);
+    } else {
+      send(file, null);
+    }
+  };
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button size="lg" className="w-full">
-          Marcar como pago
-        </Button>
-      </DialogTrigger>
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-sm">
+          <Paperclip className="size-4 text-muted-foreground" />
+          Comprovantes
+        </CardTitle>
+      </CardHeader>
 
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>O pedido {order.code} foi pago?</DialogTitle>
-          <DialogDescription>
-            {money(order.total)}
-            {order.customerName ? ` de ${order.customerName}` : ""}. O pedido sai da lista
-            de não pagos, e a baixa fica registrada com o seu nome.
-          </DialogDescription>
-        </DialogHeader>
+      <CardContent className="space-y-3">
+        {credit && (
+          <p className="text-sm">
+            {order.balanceDue <= 0
+              ? "Quitado"
+              : `Recebido ${money(order.amountReceived)} de ${money(order.total - order.downPayment)} · falta ${money(order.balanceDue)}`}
+          </p>
+        )}
 
-        <DialogFooter>
-          <DialogClose asChild>
-            <Button variant="outline">Voltar</Button>
-          </DialogClose>
+        {receipts.length === 0 ? (
+          <p className="text-sm text-muted-foreground">Nenhum comprovante anexado.</p>
+        ) : (
+          <ul className="divide-y divide-border">
+            {receipts.map((receipt) => (
+              <ReceiptRow key={receipt.id} order={order} receipt={receipt} />
+            ))}
+          </ul>
+        )}
+
+        {!readOnly && (
+          <>
+            <input
+              ref={input}
+              type="file"
+              accept="image/*,application/pdf"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                void pick(file);
+              }}
+            />
+            <Button
+              variant="outline"
+              className="h-11 w-full"
+              disabled={uploading}
+              onClick={() => input.current?.click()}
+            >
+              <Paperclip className="size-4" />
+              {uploading ? "Enviando..." : "Anexar comprovante"}
+            </Button>
+            <p className="text-xs text-muted-foreground">
+              Foto ou PDF, até {fileSize(maxBytes)}.
+              {asksAmount && " Cada comprovante abate o valor pago do restante."}
+              {order.paymentMethod === "cash" &&
+                " Em dinheiro, uma foto das notas serve de comprovante."}
+            </p>
+
+            <Dialog
+              open={pending !== null}
+              onOpenChange={(open) => {
+                if (!open && !uploading) setPending(null);
+              }}
+            >
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>Quanto o cliente pagou?</DialogTitle>
+                  <DialogDescription>
+                    {pending?.name}: o valor sai do restante. Quando os comprovantes cobrem tudo,
+                    o pedido fica quitado.
+                  </DialogDescription>
+                </DialogHeader>
+
+                <Field
+                  label="Valor pago"
+                  htmlFor="receipt_amount"
+                  hint={`Restante: ${money(order.balanceDue)}`}
+                  error={amount === "" ? undefined : amountError}
+                >
+                  <MoneyInput
+                    id="receipt_amount"
+                    className="h-11"
+                    value={amount}
+                    onChange={setAmount}
+                  />
+                </Field>
+
+                <DialogFooter>
+                  <DialogClose asChild>
+                    <Button variant="outline" disabled={uploading}>
+                      Voltar
+                    </Button>
+                  </DialogClose>
+                  <Button
+                    disabled={uploading || amountError !== undefined}
+                    onClick={() => pending && send(pending, amount)}
+                  >
+                    {uploading ? "Enviando..." : "Anexar comprovante"}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+};
+
+const ReceiptRow: React.FC<{ order: Order; receipt: PaymentReceipt }> = ({ order, receipt }) => {
+  const { readOnly } = useAuth();
+  const Icon = receipt.contentType === "application/pdf" ? FileText : ImageIcon;
+  const href = `/pedidos/${order.id}/comprovantes/${receipt.id}`;
+
+  return (
+    <li className="flex items-center gap-3 py-2">
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener"
+        className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-lg"
+      >
+        <Icon className="size-5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0">
+          <span className="block truncate text-sm font-medium underline underline-offset-4">
+            {receipt.filename}
+          </span>
+          <span className="block truncate text-xs text-muted-foreground">
+            {receipt.amount !== null && (
+              <span className="font-medium text-foreground">{money(receipt.amount)} · </span>
+            )}
+            {fileSize(receipt.size)} · {receipt.userName ?? "—"} ·{" "}
+            {dateTimeLabel(receipt.insertedAt)}
+          </span>
+        </span>
+      </a>
+
+      {/* Pedido finalizado não perde o comprovante (o domínio recusa): o
+          botão nem aparece. Nem para o visualizador, que só consulta. */}
+      {order.finalizedAt === null && !readOnly && (
+      <AlertDialog>
+        <AlertDialogTrigger asChild>
           <Button
-            disabled={processing}
-            onClick={() =>
-              post(`/pedidos/${order.id}/pagamento`, { onSuccess: () => setOpen(false) })
-            }
+            variant="ghost"
+            size="icon"
+            className="size-11 shrink-0 text-muted-foreground"
+            aria-label={`Remover ${receipt.filename}`}
           >
-            {processing ? "Registrando..." : "Confirmar pagamento"}
+            <Trash2 className="size-4" />
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </AlertDialogTrigger>
+
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remover o comprovante?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {receipt.filename} sai do pedido {order.code} e o arquivo não pode ser
+              recuperado. A remoção fica no log de auditoria com o seu nome.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+
+          <AlertDialogFooter>
+            <AlertDialogCancel>Voltar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => router.delete(`/pedidos/${order.id}/comprovantes/${receipt.id}`, {
+                preserveScroll: true,
+              })}
+            >
+              Remover
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      )}
+    </li>
   );
 };
 
@@ -277,7 +726,7 @@ const MarkPaidDialog: React.FC<{ order: Order }> = ({ order }) => {
  */
 const Delivery: React.FC<{ order: Order; drivers: Driver[] }> = ({ order, drivers }) => {
   const { post, processing } = useForm({});
-  const { isDriver } = useAuth();
+  const { isDriver, readOnly } = useAuth();
   const advance = (stage: string) => post(`/pedidos/${order.id}/entrega/${stage}`);
 
   const pending = order.deliveryStatus === "pending";
@@ -316,11 +765,11 @@ const Delivery: React.FC<{ order: Order; drivers: Driver[] }> = ({ order, driver
         </ol>
 
         {/* Despachar é do balcão, e só enquanto o pedido está na fila. */}
-        {!isDriver && pending && (
+        {!isDriver && !readOnly && pending && (
           <DispatchDialog order={order} drivers={drivers} disabled={processing} />
         )}
 
-        {pending && (
+        {!readOnly && pending && (
           <div className="grid gap-2">
             <Button size="lg" disabled={processing} onClick={() => advance("saiu")}>
               Saiu para entrega
@@ -336,7 +785,7 @@ const Delivery: React.FC<{ order: Order; drivers: Driver[] }> = ({ order, driver
           </div>
         )}
 
-        {order.deliveryStatus === "out_for_delivery" && (
+        {!readOnly && order.deliveryStatus === "out_for_delivery" && (
           <Button
             size="lg"
             className="w-full"
@@ -349,7 +798,7 @@ const Delivery: React.FC<{ order: Order; drivers: Driver[] }> = ({ order, driver
 
         {/* Desfazer devolve o pedido à fila e tira o entregador — é conserto
             de marcação errada, e quem conserta é o balcão. */}
-        {!isDriver && !pending && (
+        {!isDriver && !readOnly && !pending && (
           <Button
             variant="ghost"
             size="sm"

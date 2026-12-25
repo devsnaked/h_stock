@@ -7,40 +7,47 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DeliveryBadge } from "@/components/DeliveryBadge";
+import {
+  ActiveFilterChips,
+  OrderFiltersSheet,
+  type OrderFilterOptions,
+  type OrderFilterValues,
+} from "@/components/OrderFilters";
 import { PaymentBadge } from "@/components/PaymentBadge";
 import { Pagination, type Page } from "@/components/Pagination";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/hooks/useAuth";
 import { dateLabel, dateTimeLabel, money } from "@/lib/format";
 import type { Order } from "@/types";
 
 type Props = {
   orders: Order[];
-  filter: string;
-  /** Só vendas a prazo ainda não pagas — combina com o filtro de entrega. */
-  unpaid: boolean;
+  /** Os filtros em vigor, como o servidor os entendeu (a lista mora na URL). */
+  filters: OrderFilterValues;
+  options: OrderFilterOptions;
+  /** Hoje no fuso da loja, para os atalhos de período. */
+  today: string;
   /** O termo em vigor, devolvido pelo servidor — a busca mora na URL. */
   search: string;
-  /** Quem alcança os pedidos da equipe inteira vê de quem é cada um. */
-  managesOrders: boolean;
   page: Page;
+  /**
+   * Com "a prazo em aberto" ou "vencidos": quanto falta receber do recorte
+   * inteiro (todas as páginas). Com o filtro de cliente, o que ele deve.
+   */
+  owed: { orders: number; total: number } | null;
 };
-
-const FILTERS = [
-  { id: "todos", label: "Todos" },
-  { id: "pendentes", label: "A entregar" },
-  { id: "caminho", label: "A caminho" },
-  { id: "entregues", label: "Entregues" },
-];
 
 export default function OrdersIndex({
   orders,
-  filter,
-  unpaid,
+  filters,
+  options,
+  today,
   search,
-  managesOrders,
   page,
+  owed,
 }: Props) {
   const { url } = usePage();
+  const { registersOrders, seesOrders } = useAuth();
 
   /**
    * A lista inteira mora na URL: filtro, busca, período e página. Assim o
@@ -67,71 +74,72 @@ export default function OrdersIndex({
 
   // Trocar filtro ou busca volta para a primeira página: continuar na página
   // 4 de um resultado que agora tem duas seria uma tela vazia.
-  const apply = (id: string) =>
-    navigate({ entrega: id === "todos" ? null : id, pagina: null });
+  const applyFilters = (next: OrderFilterValues) =>
+    navigate({ ...next, pagina: null });
+
+  const filtering = Object.values(filters).some((value) => value !== null);
 
   return (
     <AppLayout
       title="Pedidos"
-      subtitle={managesOrders ? "Todos os pedidos da loja" : "Os pedidos que você registrou"}
+      subtitle={seesOrders ? "Todos os pedidos da loja" : "Os pedidos que você registrou"}
     >
       <div className="space-y-4">
         {/* Filtros à esquerda, registrar à direita: as duas coisas que se faz
-            ao abrir a tela ficam na mesma linha. Os filtros rolam na
-            horizontal quando não cabem; o botão não sai do lugar. */}
+            ao abrir a tela ficam na mesma linha. */}
         <div className="flex items-center gap-2">
-          <div className="flex flex-1 items-center gap-2 overflow-x-auto pb-1">
-            {FILTERS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                onClick={() => apply(option.id)}
-                aria-pressed={filter === option.id}
-                className={cn(
-                  "h-9 shrink-0 rounded-full border px-3.5 text-sm font-medium transition-colors",
-                  filter === option.id
-                    ? "border-transparent bg-primary text-primary-foreground"
-                    : "border-border bg-card text-muted-foreground",
-                )}
-              >
-                {option.label}
-              </button>
-            ))}
+          <OrderFiltersSheet
+            filters={filters}
+            options={options}
+            today={today}
+            onApply={applyFilters}
+          />
 
-            {/* Pagamento é outra pergunta que a entrega, e por isso um
-                interruptor à parte: "a entregar e não pagos" é uma lista
-                válida. Separado dos outros por um traço para não parecer mais
-                uma opção do mesmo grupo. */}
-            <span aria-hidden className="h-5 w-px shrink-0 bg-border" />
-            <button
-              type="button"
-              onClick={() => navigate({ pagamento: unpaid ? null : "pendente", pagina: null })}
-              aria-pressed={unpaid}
-              className={cn(
-                "h-9 shrink-0 rounded-full border px-3.5 text-sm font-medium transition-colors",
-                unpaid
-                  ? "border-transparent bg-primary text-primary-foreground"
-                  : "border-border bg-card text-muted-foreground",
-              )}
-            >
-              Não pagos
-            </button>
-          </div>
+          <div className="flex-1" />
 
-          <Button asChild size="sm" className="shrink-0">
-            <Link href="/pedidos/novo">
-              <Plus className="size-4" />
-              <span>
-                Novo<span className="hidden sm:inline"> pedido</span>
-              </span>
-            </Link>
-          </Button>
+          {registersOrders && (
+            <Button asChild size="sm" className="shrink-0">
+              <Link href="/pedidos/novo">
+                <Plus className="size-4" />
+                <span>
+                  Novo<span className="hidden sm:inline"> pedido</span>
+                </span>
+              </Link>
+            </Button>
+          )}
         </div>
+
+        <ActiveFilterChips
+          filters={filters}
+          options={options}
+          onRemove={(keys) =>
+            navigate({ ...Object.fromEntries(keys.map((key) => [key, null])), pagina: null })
+          }
+        />
 
         <SearchField
           value={search}
           onSearch={(term) => navigate({ busca: term || null, pagina: null })}
         />
+
+        {owed && owed.orders > 0 && (
+          <Card>
+            <CardContent className="flex items-center justify-between gap-3 p-4">
+              <div className="min-w-0">
+                <p className="text-sm text-muted-foreground">
+                  {filters.pagamento === "vencidos" ? "Vencido" : "Falta receber"}
+                  {filters.cliente
+                    ? ` de ${options.customers.find((customer) => customer.id === filters.cliente)?.name ?? "cliente"}`
+                    : ""}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {owed.orders === 1 ? "1 pedido" : `${owed.orders} pedidos`}
+                </p>
+              </div>
+              <p className="shrink-0 text-lg font-semibold tabular-nums">{money(owed.total)}</p>
+            </CardContent>
+          </Card>
+        )}
 
         {orders.length === 0 ? (
           <Card>
@@ -140,11 +148,9 @@ export default function OrdersIndex({
               <p className="text-sm text-muted-foreground">
                 {search !== ""
                   ? `Nada encontrado para "${search}".`
-                  : unpaid
-                    ? "Nenhuma venda a prazo em aberto."
-                    : filter === "todos"
-                      ? "Nenhum pedido registrado."
-                      : "Nenhum pedido nesta situação."}
+                  : filtering
+                    ? "Nenhum pedido com esses filtros."
+                    : "Nenhum pedido registrado."}
               </p>
             </CardContent>
           </Card>
@@ -164,7 +170,7 @@ export default function OrdersIndex({
                           {order.itemsCount
                             ? ` · ${order.itemsCount} ${order.itemsCount === 1 ? "item" : "itens"}`
                             : ""}
-                          {managesOrders && order.userName ? ` · ${order.userName}` : ""}
+                          {seesOrders && order.userName ? ` · ${order.userName}` : ""}
                         </p>
 
                         {/* Para quem foi mandado: é a pergunta do balcão
@@ -209,6 +215,7 @@ export default function OrdersIndex({
                           <div className="flex flex-wrap justify-end gap-1">
                             <PaymentBadge order={order} />
                             <DeliveryBadge order={order} />
+                            {order.finalizedAt && <Badge>finalizado</Badge>}
                           </div>
                         )}
                       </div>

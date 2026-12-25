@@ -14,6 +14,8 @@ defmodule Web.SecurityController do
 
   alias Core.Accounts.Totp
   alias Core.Accounts.User
+  alias Core.Notifications
+  alias Core.Notifications.WebPush
 
   def show(conn, _params) do
     user = actor(conn)
@@ -21,6 +23,7 @@ defmodule Web.SecurityController do
     conn
     |> two_factor_prop(user)
     |> maybe_enrollment_prop(user)
+    |> push_prop(user)
     |> render_inertia("Security")
   end
 
@@ -113,4 +116,18 @@ defmodule Web.SecurityController do
   end
 
   defp maybe_enrollment_prop(conn, _user), do: conn
+
+  # O switch das notificações. `vapid_public_key` nulo é o servidor sem chaves
+  # (a tela explica em vez de oferecer o switch); `endpoints` são os aparelhos
+  # desta pessoa, para o navegador saber se ESTE está entre eles — um celular
+  # inscrito por quem estava logado antes aparece desligado para quem está
+  # agora.
+  defp push_prop(conn, user) do
+    endpoints = Enum.map(Notifications.list_push_subscriptions!(actor: user), & &1.endpoint)
+
+    assign_prop(conn, :push, %{
+      vapid_public_key: WebPush.public_key(),
+      endpoints: endpoints
+    })
+  end
 end

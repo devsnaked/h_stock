@@ -40,6 +40,15 @@ export function weight(grams: number): string {
   return `${trim(value)} g`;
 }
 
+/** Tamanho de arquivo, como o celular mostra: "340 KB", "2,1 MB". */
+export function fileSize(bytes: number): string {
+  if (bytes >= 1_000_000) {
+    return `${(bytes / 1_000_000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} MB`;
+  }
+
+  return `${Math.max(1, Math.round(bytes / 1_000))} KB`;
+}
+
 /** Converte para gramas o que foi digitado numa unidade. */
 export const toGrams = (quantity: number, unit: Unit) =>
   unit === "kg" ? quantity * 1000 : quantity;

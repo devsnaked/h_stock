@@ -2,6 +2,7 @@ import * as React from "react";
 import { createInertiaApp, router } from "@inertiajs/react";
 import { createRoot } from "react-dom/client";
 import type { SharedProps } from "./types";
+import { registerServiceWorker } from "./lib/push";
 
 // O Phoenix protege todo POST/PUT/DELETE com CSRF. O token vem em dois
 // lugares: a `<meta>` renderizada no boot e o prop `csrfToken`, publicado a
@@ -84,3 +85,7 @@ createInertiaApp({
     color: "#4f46e5",
   },
 });
+
+// O service worker das notificações (`/sw.js`). Registrado em toda abertura
+// para o aparelho que já ligou o push continuar recebendo; sem suporte, nada.
+registerServiceWorker();

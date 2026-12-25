@@ -80,6 +80,8 @@ defmodule Web.DeliveryControllerTest do
         conn
         |> log_in(employee)
         |> post(~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,
@@ -104,6 +106,8 @@ defmodule Web.DeliveryControllerTest do
         conn
         |> log_in(employee)
         |> post(~p"/pedidos", %{
+          "customer_name" => "Cliente Balcão",
+          "payment_method" => "cash",
           "items" => [
             %{
               "product_id" => product.id,

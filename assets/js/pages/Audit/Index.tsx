@@ -3,12 +3,14 @@ import { Link, router, usePage } from "@inertiajs/react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  BadgeCheck,
   Ban,
   Bike,
   CheckCheck,
   Coins,
   HandCoins,
   PackagePlus,
+  Paperclip,
   Pencil,
   Receipt,
   RotateCcw,
@@ -76,6 +78,11 @@ const LOOK: Record<
     label: "Produto cadastrado",
   },
   product_updated: { icon: Pencil, tone: "text-muted-foreground", label: "Produto alterado" },
+  product_payment_registered: {
+    icon: HandCoins,
+    tone: "text-amber-600 dark:text-amber-400",
+    label: "Pagamento de produto",
+  },
   order_registered: {
     icon: Receipt,
     tone: "text-emerald-600 dark:text-emerald-400",
@@ -100,6 +107,17 @@ const LOOK: Record<
     label: "Pago",
   },
   order_updated: { icon: Pencil, tone: "text-muted-foreground", label: "Pedido editado" },
+  order_receipt_attached: {
+    icon: Paperclip,
+    tone: "text-emerald-600 dark:text-emerald-400",
+    label: "Comprovante anexado",
+  },
+  order_receipt_removed: { icon: Paperclip, tone: "text-destructive", label: "Comprovante removido" },
+  order_finalized: {
+    icon: BadgeCheck,
+    tone: "text-emerald-600 dark:text-emerald-400",
+    label: "Finalizado",
+  },
 };
 
 export default function AuditIndex({

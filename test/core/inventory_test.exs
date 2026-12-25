@@ -351,7 +351,12 @@ defmodule Core.InventoryTest do
 
       assert {:error, %Ash.Error.Forbidden{}} =
                Inventory.create_product(
-                 %{name: "Novo", unit: :kg, price_per_gram: Decimal.new("0.1")},
+                 %{
+                   name: "Novo",
+                   unit: :kg,
+                   price_per_gram: Decimal.new("0.1"),
+                   min_price_per_gram: Decimal.new("0.05")
+                 },
                  actor: employee
                )
 

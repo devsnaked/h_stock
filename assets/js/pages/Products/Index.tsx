@@ -7,7 +7,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/hooks/useAuth";
-import { priceIn, unitLabel, unitPrice, weight } from "@/lib/format";
+import { money, priceIn, unitLabel, unitPrice, weight } from "@/lib/format";
 import type { Product } from "@/types";
 
 type Props = { products: Product[]; search: string | null };
@@ -80,25 +80,31 @@ export default function ProductsIndex({ products, search }: Props) {
               <li key={product.id}>
                 <Link href={`/produtos/${product.id}`}>
                   <Card className="transition-colors active:bg-accent">
-                    <CardContent className="flex items-center justify-between gap-3 p-4">
-                      <div className="min-w-0 space-y-1">
-                        <p className="truncate font-medium">{product.name}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {unitPrice(priceIn(product.pricePerGram, product.unit))} /{" "}
-                          {unitLabel(product.unit)}
-                        </p>
+                    <CardContent className="space-y-3 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <p className="truncate font-medium">{product.name}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {unitPrice(priceIn(product.pricePerGram, product.unit))} /{" "}
+                            {unitLabel(product.unit)}
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 flex-col items-end gap-1">
+                          <span className="text-sm font-semibold tabular-nums">
+                            {weight(product.stockGrams)}
+                          </span>
+                          {!product.active ? (
+                            <Badge variant="outline">inativo</Badge>
+                          ) : product.lowStock ? (
+                            <Badge variant="warning">estoque baixo</Badge>
+                          ) : null}
+                        </div>
                       </div>
 
-                      <div className="flex shrink-0 flex-col items-end gap-1">
-                        <span className="text-sm font-semibold tabular-nums">
-                          {weight(product.stockGrams)}
-                        </span>
-                        {!product.active ? (
-                          <Badge variant="outline">inativo</Badge>
-                        ) : product.lowStock ? (
-                          <Badge variant="warning">estoque baixo</Badge>
-                        ) : null}
-                      </div>
+                      {product.purchasedCost !== undefined && product.paidTotal !== undefined && (
+                        <CostPaid cost={product.purchasedCost} paid={product.paidTotal} />
+                      )}
                     </CardContent>
                   </Card>
                 </Link>
@@ -110,3 +116,31 @@ export default function ProductsIndex({ products, search }: Props) {
     </AppLayout>
   );
 }
+
+/**
+ * Custo da compra contra o que já se pagou por ela. Só o admin recebe os dois
+ * números — para os outros o servidor nem manda, e a linha não existe.
+ */
+const CostPaid: React.FC<{ cost: number; paid: number }> = ({ cost, paid }) => {
+  // Em centavos: diferença de ponto flutuante não pode virar "falta R$ 0,00".
+  const due = Math.round(cost * 100) - Math.round(paid * 100);
+
+  return (
+    <dl className="grid grid-cols-3 gap-2 border-t border-border pt-3 text-xs">
+      <div className="min-w-0">
+        <dt className="text-muted-foreground">Custo</dt>
+        <dd className="truncate font-medium tabular-nums">{money(cost)}</dd>
+      </div>
+      <div className="min-w-0">
+        <dt className="text-muted-foreground">Pago</dt>
+        <dd className="truncate font-medium tabular-nums">{money(paid)}</dd>
+      </div>
+      <div className="min-w-0 text-right">
+        <dt className="text-muted-foreground">{due < 0 ? "Pago a mais" : "Falta pagar"}</dt>
+        <dd className="truncate font-medium tabular-nums">
+          {due === 0 ? "quitado" : money(Math.abs(due) / 100)}
+        </dd>
+      </div>
+    </dl>
+  );
+};

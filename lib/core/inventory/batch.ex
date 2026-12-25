@@ -83,6 +83,12 @@ defmodule Core.Inventory.Batch do
   end
 
   policies do
+    # Visualizador enxerga, não age: nenhuma escrita deste recurso é dele.
+    policy action_type([:create, :update, :destroy]) do
+      forbid_if actor_attribute_equals(:role, :viewer)
+      authorize_if always()
+    end
+
     # O funcionário precisa enxergar os lotes para escolher de qual vende. O
     # custo não vaza por isso: quem esconde o campo de quem não gerencia
     # estoque é o `Web.Serializers`.
@@ -172,6 +178,13 @@ defmodule Core.Inventory.Batch do
               :decimal,
               {Core.Calculations.Arithmetic, mult: [:remaining_grams, :cost_per_gram]} do
       description "Quanto dinheiro ainda está parado neste lote."
+      public? true
+    end
+
+    calculate :total_cost,
+              :decimal,
+              {Core.Calculations.Arithmetic, mult: [:initial_grams, :cost_per_gram]} do
+      description "Quanto custou a compra inteira deste lote."
       public? true
     end
 

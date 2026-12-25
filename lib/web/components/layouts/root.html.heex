@@ -10,6 +10,15 @@
     <.inertia_title :if={assigns[:page_title]}>{@page_title}</.inertia_title>
     <.inertia_head content={assigns[:inertia_head]} />
 
+    <%!-- Instalável (PWA): é o que deixa o iPhone receber notificação — lá o
+          push só existe com o site adicionado à Tela de Início. O nome é
+          neutro ("Loja") pelo mesmo motivo do título: não anunciar o sistema. --%>
+    <link rel="manifest" href={~p"/manifest.webmanifest"} />
+    <link rel="apple-touch-icon" href={~p"/images/apple-touch-icon.png"} />
+    <meta name="apple-mobile-web-app-title" content="Loja" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0d0d0d" media="(prefers-color-scheme: dark)" />
+
     <link rel="stylesheet" href={~p"/assets/css/app.css"} />
     <%!-- `type="module"`: o bundle sai em ESM por causa do code splitting do
           esbuild, então não pode ser carregado como script clássico. --%>

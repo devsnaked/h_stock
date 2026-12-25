@@ -44,5 +44,7 @@ npm-debug.log
 
 # Segredos de produção.
 .env.prod
+.env.prod.*
+!.env.prod.example
 deploy.env
 backups/

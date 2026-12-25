@@ -9,6 +9,12 @@ defmodule Core.Inventory.Product do
 
   Entrada abre um lote novo (com custo); saída, devolução e ajuste sempre
   dizem de qual lote estão falando.
+
+  O preço é uma **faixa**: `min_price_per_gram` (o "valor de custo" da tela, o
+  mínimo de venda) até `price_per_gram` (o preço de venda, que é o máximo e o
+  que o balcão cobra). Quem gerencia o estoque escolhe o preço de cada linha
+  do pedido dentro dela. São números da tabela de preço, não do estoque: o
+  custo que vira lucro continua sendo o do lote.
   """
   use Ash.Resource,
     otp_app: :h_stock,
@@ -31,7 +37,7 @@ defmodule Core.Inventory.Product do
 
     create :create do
       primary? true
-      accept [:name, :unit, :price_per_gram, :min_stock_grams, :active]
+      accept [:name, :unit, :price_per_gram, :min_price_per_gram, :min_stock_grams, :active]
 
       argument :initial_stock_grams, :decimal do
         description "Saldo inicial. Vira o primeiro lote."
@@ -49,6 +55,11 @@ defmodule Core.Inventory.Product do
         description "Nome do primeiro lote. Em branco vira \"Lote de DD/MM\"."
       end
 
+      validate present(:min_price_per_gram), message: "informe o valor de custo"
+
+      validate compare(:min_price_per_gram, less_than_or_equal_to: :price_per_gram),
+        message: "o valor de custo não pode passar do preço de venda"
+
       # O log antes do saldo inicial: os hooks rodam na ordem em que são
       # registrados, e a linha do cadastro tem de vir antes da entrada de
       # mercadoria que ele abriu.
@@ -58,12 +69,21 @@ defmodule Core.Inventory.Product do
 
     update :update do
       primary? true
-      accept [:name, :unit, :price_per_gram, :min_stock_grams, :active]
+      accept [:name, :unit, :price_per_gram, :min_price_per_gram, :min_stock_grams, :active]
 
       # O log compara o registro antes e depois para dizer o que mudou, e
       # comparar exige ler a linha — que é justamente o que o update atômico
       # evita fazer.
       require_atomic? false
+
+      # Produto cadastrado antes da faixa existir fica sem o valor de custo
+      # até alguém editá-lo — e a edição já pede. Só aqui e no cadastro: as
+      # ações de estoque também são updates, e vender um produto antigo não
+      # pode esbarrar na falta do mínimo.
+      validate present(:min_price_per_gram), message: "informe o valor de custo"
+
+      validate compare(:min_price_per_gram, less_than_or_equal_to: :price_per_gram),
+        message: "o valor de custo não pode passar do preço de venda"
 
       change {Core.Inventory.Changes.LogProductChange, action: :updated}
     end
@@ -134,6 +154,12 @@ defmodule Core.Inventory.Product do
   end
 
   policies do
+    # Visualizador enxerga, não age: nem cadastro, nem preço, nem estoque.
+    policy action_type([:create, :update, :destroy]) do
+      forbid_if actor_attribute_equals(:role, :viewer)
+      authorize_if always()
+    end
+
     # Qualquer usuário autenticado precisa ler o catálogo para montar pedidos.
     policy action_type(:read) do
       authorize_if actor_present()
@@ -171,6 +197,18 @@ defmodule Core.Inventory.Product do
 
     attribute :price_per_gram, :decimal do
       allow_nil? false
+      public? true
+      constraints min: 0
+    end
+
+    attribute :min_price_per_gram, :decimal do
+      description """
+      Valor de custo: o mínimo por que o produto pode ser vendido. Com o
+      `price_per_gram` (o máximo), forma a faixa em que quem gerencia o
+      estoque escolhe o preço de cada linha do pedido. Não é o custo do lote —
+      o lucro continua saindo dele.
+      """
+
       public? true
       constraints min: 0
     end
@@ -214,6 +252,10 @@ defmodule Core.Inventory.Product do
       filter expr(remaining_grams > 0)
       sort inserted_at: :asc
     end
+
+    has_many :payments, Core.Inventory.ProductPayment do
+      description "O que se pagou pelo produto. A policy do pagamento deixa só o admin ler."
+    end
   end
 
   calculations do
@@ -231,6 +273,18 @@ defmodule Core.Inventory.Product do
               :decimal,
               {Core.Calculations.Rollup, relationship: :batches, field: :remaining_cost} do
       description "Dinheiro parado no estoque: soma do que sobrou de cada lote."
+    end
+
+    calculate :purchased_cost,
+              :decimal,
+              {Core.Calculations.Rollup, relationship: :batches, field: :total_cost} do
+      description "Quanto custou tudo o que entrou: a compra inteira de cada lote."
+    end
+
+    calculate :paid_total,
+              :decimal,
+              {Core.Calculations.Rollup, relationship: :payments, field: :amount} do
+      description "Soma dos pagamentos lançados para o produto (ao fornecedor)."
     end
   end
 
